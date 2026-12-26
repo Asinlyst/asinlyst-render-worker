@@ -1,0 +1,2119 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import crypto from 'node:crypto';
+import zlib from 'node:zlib';
+import { execFileSync, spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import http from 'node:http';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+// All writable state lives in DATA_DIR (defaults to this folder; Render dir is writable/ephemeral).
+// Ignores Windows ProgramData service locks so a Render build can run cleanly on any machine.
+const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : __dirname;
+try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch { /* ignore */ }
+const STATE_PATH = path.join(DATA_DIR, 'state.json');
+const LOCK_PATH = path.join(DATA_DIR, 'worker.lock');
+const LOG_PATH = path.join(DATA_DIR, 'worker.log');
+const PENDING_PATH = path.join(DATA_DIR, 'pending.jsonl');
+const CONFIG_PATH = path.join(DATA_DIR, 'worker.config.json');
+const API_BASE = 'https://asinlyst.com';
+const EDGE_INGEST_URL = 'https://ingest.asinlyst.com/worker-ingest';
+const EDGE_API_BASE = String(process.env.EDGE_API_BASE_URL || 'https://ingest.asinlyst.com').trim().replace(/\/+$/, '');
+const WORKER_VERSION = '4.2.0-render-v2-isolated';
+const SOURCE_CHANNEL = 'render_v2';
+const UPDATE_URL = `${API_BASE}/api/telemetry/worker-version`;
+
+// Basic-only fields kept; non-basic stripped in postTelemetry
+const BASIC_FIELDS = [
+  'asin', 'title', 'brand', 'listPrice', 'offerPrice',
+  'bsr', 'subBsr', 'boughtPastMonth', 'rating', 'reviewCount',
+  'category', 'rootCategory', 'categoryPath', 'subCategory', 'browseNodeId', 'rootBrowseNodeId', 'browseNodePath', 'subBrowseNodeId',
+  'stockStatus',
+];
+const BATCH_SIZE = 50; // ASINs per POST
+
+const MARKET_PLAN = [
+  'US','US','US','US','US','US','US','US','US','US', // 10 US
+  'UK','UK','UK','UK',                              // 4 UK
+  'DE','FR','JP','CA','MX',                         // 5 others
+];
+
+// Per-worker assignment (set via env)
+const WORKER_MARKET = String(process.env.WORKER_MARKET || '').trim().toUpperCase();
+const WORKER_SLOT = parseInt(process.env.WORKER_SLOT || '0');
+let ASSIGNED_MARKET = 'US';
+if (WORKER_MARKET && MARKET_PLAN.includes(WORKER_MARKET)) {
+  ASSIGNED_MARKET = WORKER_MARKET;
+} else {
+  const planLen = MARKET_PLAN.length;
+  const slotIdx = (WORKER_SLOT % planLen + planLen) % planLen;
+  ASSIGNED_MARKET = MARKET_PLAN[slotIdx];
+}
+
+const DEFAULT_CONFIG = {
+  workerName: '', // Optional friendly tag e.g. 'Rakib-PC' (auto hostname-user if empty)
+  role: 'auto', // 'auto' | 'hybrid' | 'discovery' | 'enrichment' | 'specialist'
+  enableHighRisk: false,
+  enableOffersAjax: false,
+  enableChildCrawl: false,
+  enableSellerScan: false,
+  enableReviews: false,
+  enableStockProbe: false,
+  maxDailyStockProbes: 15,
+  maxDailyOffersAjax: 40,
+  maxDailyReviews: 30,
+  // Render collect-only knobs (overridden by env below)
+  pollEveryTicks: 0, // 0 = auto (3 in collect-only, 25 in discovery)
+  waitBaseMs: 14_000,
+  waitJitterMs: 4_000,
+  batchSize: 50,
+  throttleMs: 0,
+};
+
+function loadConfig() {
+  let cfg = { ...DEFAULT_CONFIG };
+  try {
+    if (fs.existsSync(CONFIG_PATH)) {
+      const raw = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8').replace(/^\uFEFF/, ''));
+      if (raw && typeof raw === 'object') cfg = { ...DEFAULT_CONFIG, ...raw };
+    }
+  } catch { /* ignore */ }
+  const env = process.env;
+  // Discovery-ON default for Render/cloud. Set COLLECT_ONLY=1 for product-page-only mode.
+  const collectOnly = env.COLLECT_ONLY === '1';
+  if (env.WORKER_NAME) cfg.workerName = String(env.WORKER_NAME).trim().replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 32);
+  if (env.ROLE) cfg.role = String(env.ROLE).trim();
+  else if (collectOnly) cfg.role = 'enrichment'; // product-page collector only
+  else if (!cfg.role || cfg.role === 'auto') cfg.role = 'discovery'; // search/discovery pages + related ASINs
+  if (env.POLL_EVERY_TICKS) cfg.pollEveryTicks = Math.max(1, Math.min(60, Number(env.POLL_EVERY_TICKS) || 25));
+  if (env.WAIT_BASE_MS) cfg.waitBaseMs = Math.max(8_000, Number(env.WAIT_BASE_MS) || 14_000);
+  if (env.WAIT_JITTER_MS) cfg.waitJitterMs = Math.max(0, Number(env.WAIT_JITTER_MS) || 4_000);
+  cfg.collectOnly = collectOnly;
+  cfg.dryRun = env.DRY_RUN === '1';
+
+  // Render basic collector config
+  cfg.assignedMarket = ASSIGNED_MARKET;
+  cfg.baseMarket = ASSIGNED_MARKET;
+  cfg.batchSize = BATCH_SIZE;
+  cfg.pauseWorker = env.PAUSE_WORKER === '1';
+  cfg.pauseUntil = Number(env.PAUSE_WORKER_UNTIL || 0) || 0;
+  if (env.THROTTLE_MS) cfg.throttleMs = Math.max(0, Number(env.THROTTLE_MS) || 0);
+  cfg.envWaitBaseMs = cfg.waitBaseMs;
+  cfg.envWaitJitterMs = cfg.waitJitterMs;
+  return cfg;
+}
+
+function logLine(msg) {
+  try {
+    const line = `[${new Date().toISOString()}] ${msg}\n`;
+    // Mirror to stdout so Render Dashboard -> Logs (Live tail) shows activity.
+    console.log(line.trim());
+    if (fs.existsSync(LOG_PATH) && fs.statSync(LOG_PATH).size > 200_000) {
+      const tail = fs.readFileSync(LOG_PATH, 'utf8').slice(-50_000);
+      fs.writeFileSync(LOG_PATH, tail + line, 'utf8');
+    } else {
+      fs.appendFileSync(LOG_PATH, line, 'utf8');
+    }
+  } catch { /* ignore */ }
+}
+
+const USER_AGENTS = [
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36',
+];
+
+const CATEGORY_SEEDS = [
+  'https://www.amazon.com/gp/movers-and-shakers',
+  'https://www.amazon.com/gp/movers-and-shakers/home-garden',
+  'https://www.amazon.com/gp/movers-and-shakers/kitchen',
+  'https://www.amazon.com/gp/movers-and-shakers/beauty',
+  'https://www.amazon.com/gp/movers-and-shakers/pet-supplies',
+  'https://www.amazon.com/gp/movers-and-shakers/toys-and-games',
+  'https://www.amazon.com/gp/movers-and-shakers/electronics',
+  'https://www.amazon.com/gp/movers-and-shakers/hpc',
+  'https://www.amazon.com/gp/movers-and-shakers/sporting-goods',
+  'https://www.amazon.com/gp/movers-and-shakers/office-products',
+  'https://www.amazon.com/gp/movers-and-shakers/automotive',
+  'https://www.amazon.com/gp/movers-and-shakers/baby-products',
+  'https://www.amazon.com/gp/movers-and-shakers/hi',
+  'https://www.amazon.com/gp/movers-and-shakers/lawn-garden',
+  'https://www.amazon.com/gp/movers-and-shakers/arts-crafts',
+  'https://www.amazon.com/gp/movers-and-shakers/grocery',
+  'https://www.amazon.com/gp/new-releases/home-garden',
+  'https://www.amazon.com/gp/new-releases/kitchen',
+  'https://www.amazon.com/gp/new-releases/beauty',
+  'https://www.amazon.com/gp/new-releases/pet-supplies',
+  'https://www.amazon.com/gp/new-releases/hpc',
+  'https://www.amazon.com/gp/new-releases/sporting-goods',
+  'https://www.amazon.com/gp/new-releases/baby-products',
+  'https://www.amazon.com/gp/new-releases/office-products',
+  'https://www.amazon.com/gp/new-releases/automotive',
+  'https://www.amazon.com/gp/new-releases/hi',
+  'https://www.amazon.com/gp/most-wished-for/home-garden',
+  'https://www.amazon.com/gp/most-wished-for/kitchen',
+  'https://www.amazon.com/gp/most-wished-for/beauty',
+  'https://www.amazon.com/gp/most-wished-for/toys-and-games',
+  'https://www.amazon.com/gp/bestsellers/home-garden',
+  'https://www.amazon.com/gp/bestsellers/kitchen',
+  'https://www.amazon.com/gp/bestsellers/beauty',
+  'https://www.amazon.com/gp/bestsellers/pet-supplies',
+  'https://www.amazon.com/gp/bestsellers/toys-and-games',
+  'https://www.amazon.com/gp/bestsellers/electronics',
+  'https://www.amazon.com/gp/bestsellers/hpc',
+  'https://www.amazon.com/gp/bestsellers/sporting-goods',
+  'https://www.amazon.com/gp/bestsellers/office-products',
+  'https://www.amazon.com/gp/bestsellers/baby-products',
+  'https://www.amazon.com/gp/bestsellers/automotive',
+  'https://www.amazon.com/gp/bestsellers/hi',
+  'https://www.amazon.com/gp/bestsellers/lawn-garden',
+  'https://www.amazon.com/gp/bestsellers/industrial',
+  'https://www.amazon.com/gp/bestsellers/arts-crafts',
+  'https://www.amazon.com/gp/bestsellers/wireless',
+  'https://www.amazon.co.uk/gp/movers-and-shakers',
+  'https://www.amazon.co.uk/gp/bestsellers/kitchen',
+  'https://www.amazon.co.uk/gp/bestsellers/beauty',
+  'https://www.amazon.co.uk/gp/bestsellers/pet-supplies',
+  'https://www.amazon.de/gp/movers-and-shakers',
+  'https://www.amazon.de/gp/bestsellers/kitchen',
+  'https://www.amazon.de/gp/bestsellers/beauty',
+  'https://www.amazon.ca/gp/movers-and-shakers',
+  'https://www.amazon.ca/gp/bestsellers/kitchen',
+  'https://www.amazon.ca/gp/bestsellers/home-garden',
+  'https://www.amazon.ae/gp/movers-and-shakers',
+  'https://www.amazon.ae/gp/bestsellers/electronics',
+  'https://www.amazon.com/gp/goldbox',
+  'https://www.amazon.co.uk/gp/goldbox',
+  'https://www.amazon.de/gp/goldbox',
+  'https://www.amazon.fr/gp/movers-and-shakers',
+  'https://www.amazon.fr/gp/bestsellers/kitchen',
+  'https://www.amazon.it/gp/movers-and-shakers',
+  'https://www.amazon.it/gp/bestsellers/home',
+  'https://www.amazon.es/gp/movers-and-shakers',
+  'https://www.amazon.es/gp/bestsellers/kitchen',
+  'https://www.amazon.co.jp/gp/movers-and-shakers',
+  'https://www.amazon.com.mx/gp/movers-and-shakers',
+  'https://www.amazon.in/gp/movers-and-shakers',
+  'https://www.amazon.com.au/gp/movers-and-shakers',
+  'https://www.amazon.com/gp/new-releases/toys-and-games',
+  'https://www.amazon.com/gp/new-releases/electronics',
+  'https://www.amazon.com/gp/new-releases/lawn-garden',
+  'https://www.amazon.com/gp/new-releases/arts-crafts',
+  'https://www.amazon.com/gp/most-wished-for/pet-supplies',
+  'https://www.amazon.com/gp/most-wished-for/hpc',
+  'https://www.amazon.com/gp/most-wished-for/sporting-goods',
+  'https://www.amazon.com/gp/most-wished-for/baby-products',
+];
+function shuffle(arr) {
+  const copy = [...arr];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy;
+}
+
+function hashString(str) {
+  let h = 0;
+  const s = String(str || '');
+  for (let i = 0; i < s.length; i++) h = ((h * 31) + s.charCodeAt(i)) >>> 0;
+  return h;
+}
+
+function isMyShard(key, state) {
+  const online = Number(state?.onlineCount || 1);
+  if (online <= 1 || state?.workerSlot === undefined) return true;
+  return (hashString(key) % online) === (Number(state.workerSlot) % online);
+}
+
+function shardSeeds(arr, workerId, workerSlot, onlineCount) {
+  const len = arr.length;
+  if (!len) return [];
+  const hasServerSlot = Number(onlineCount || 0) > 1 && workerSlot !== undefined;
+  const buckets = hasServerSlot ? Math.max(2, Number(onlineCount)) : 8;
+  const bucket = hasServerSlot ? (Number(workerSlot) % buckets) : (hashString(workerId) % buckets);
+  const primary = [];
+  const rest = [];
+  for (let i = 0; i < len; i++) {
+    if (i % buckets === bucket) primary.push(arr[i]);
+    else rest.push(arr[i]);
+  }
+  return [...shuffle(primary), ...shuffle(rest)];
+}
+
+function makeWorkerId(cfg) {
+  const custom = String(cfg?.workerName || '').trim().replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 32);
+  if (custom) {
+    const normalized = /^rv2-/i.test(custom) ? custom.slice(4) : custom;
+    return `rv2-${normalized.slice(0, 28)}`;
+  }
+  const host = String(os.hostname() || 'pc').replace(/[^a-zA-Z0-9._-]/g, '').slice(0, 18);
+  let user = '';
+  try { user = String(os.userInfo().username || '').replace(/[^a-zA-Z0-9._-]/g, '').slice(0, 9); } catch { /* ignore */ }
+  const suffix = user || 'pc';
+  return `rv2-${host}-${suffix}`;
+}
+
+function loadState(cfg) {
+  try {
+    if (fs.existsSync(STATE_PATH)) {
+      const raw = JSON.parse(fs.readFileSync(STATE_PATH, 'utf8'));
+      if (raw && typeof raw === 'object') {
+        if (cfg?.workerName) raw.workerId = makeWorkerId(cfg);
+        if (!raw.runId) raw.runId = `r-${Date.now().toString(36)}`;
+        if (raw.captchaCount === undefined) raw.captchaCount = 0;
+        if (raw.paused === undefined) raw.paused = false;
+        if (raw.adminPauseUntil === undefined) raw.adminPauseUntil = 0;
+        if (raw.adminControls === undefined) raw.adminControls = {};
+        if (raw.lastError === undefined) raw.lastError = '';
+        if (raw.lastHeartbeatAt === undefined) raw.lastHeartbeatAt = 0;
+        if (raw.detailVisited === undefined || !raw.detailVisited || typeof raw.detailVisited !== 'object' || Array.isArray(raw.detailVisited)) raw.detailVisited = {};
+        if (raw.detailAttempted === undefined || !raw.detailAttempted || typeof raw.detailAttempted !== 'object' || Array.isArray(raw.detailAttempted)) raw.detailAttempted = {};
+        if (raw.detailCategoryFallbacks === undefined || !raw.detailCategoryFallbacks || typeof raw.detailCategoryFallbacks !== 'object' || Array.isArray(raw.detailCategoryFallbacks)) raw.detailCategoryFallbacks = {};
+        if (!Array.isArray(raw.basicQueue)) raw.basicQueue = [];
+        raw.basicQueue = raw.basicQueue.filter((value) => /^[A-Z]{2}:[A-Z0-9]{10}$/.test(String(value || ''))).slice(0, 2500);
+        if (Array.isArray(raw.discoveryQueue)) raw.discoveryQueue = raw.discoveryQueue.filter((url) => {
+          try { return !new URL(url).searchParams.has('k'); } catch { return false; }
+        });
+        return raw;
+      }
+    }
+  } catch { /* ignore */ }
+  const workerId = makeWorkerId(cfg);
+  return {
+    workerId,
+    ua: USER_AGENTS[Math.floor(Math.random() * USER_AGENTS.length)],
+    cookies: {},
+    blockStreak: 0,
+    lastBlockAt: 0,
+    assignedRole: '',
+    lastRoleCheckAt: 0,
+    specialistCooldownUntil: 0,
+    dailyStatsDay: new Date().toISOString().slice(0, 10),
+    dailyStockProbes: 0,
+    dailyOffersAjax: 0,
+    dailyReviews: 0,
+    queue: [],
+    discoveryQueue: shardSeeds(CATEGORY_SEEDS, workerId),
+    visited: {},
+    detailVisited: {},
+    detailAttempted: {},
+    detailCategoryFallbacks: {},
+    basicQueue: [],
+    visitedUrls: {},
+    seenNodes: {},
+    tickCount: 0,
+    collectedCount: 0,
+    backoffUntil: 0,
+    captchaCount: 0,
+    paused: false,
+    adminPauseUntil: 0,
+    adminControls: {},
+    runId: `r-${Date.now().toString(36)}`,
+    lastError: '',
+    lastHeartbeatAt: 0,
+  };
+}
+
+function saveState(st) {
+  try {
+    const tmpPath = `${STATE_PATH}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(st), 'utf8');
+    fs.renameSync(tmpPath, STATE_PATH);
+  } catch { /* ignore */ }
+}
+
+function marketFromHost(host) {
+  const h = String(host || '').toLowerCase();
+  if (h.endsWith('amazon.co.uk')) return 'UK';
+  if (h.endsWith('amazon.de')) return 'DE';
+  if (h.endsWith('amazon.ca')) return 'CA';
+  if (h.endsWith('amazon.ae')) return 'AE';
+  if (h.endsWith('amazon.fr')) return 'FR';
+  if (h.endsWith('amazon.it')) return 'IT';
+  if (h.endsWith('amazon.es')) return 'ES';
+  if (h.endsWith('amazon.co.jp')) return 'JP';
+  if (h.endsWith('amazon.com.mx')) return 'MX';
+  if (h.endsWith('amazon.in')) return 'IN';
+  if (h.endsWith('amazon.com.au')) return 'AU';
+  return 'US';
+}
+
+function hostForMarket(mkt) {
+  switch (String(mkt || 'US').toUpperCase()) {
+    case 'UK': return 'www.amazon.co.uk';
+    case 'DE': return 'www.amazon.de';
+    case 'CA': return 'www.amazon.ca';
+    case 'AE': return 'www.amazon.ae';
+    case 'FR': return 'www.amazon.fr';
+    case 'IT': return 'www.amazon.it';
+    case 'ES': return 'www.amazon.es';
+    case 'JP': return 'www.amazon.co.jp';
+    case 'MX': return 'www.amazon.com.mx';
+    case 'IN': return 'www.amazon.in';
+    case 'AU': return 'www.amazon.com.au';
+    default: return 'www.amazon.com';
+  }
+}
+
+function parseBuyBox(html) {
+  const sellerIdM = /id="sellerProfileTriggerId"[^>]*href="[^"]*seller=([A-Z0-9]{10,16})/i.exec(html)
+    || /"merchantId"\s*:\s*"([A-Z0-9]{10,16})"/i.exec(html);
+  const sellerNameM = /id="sellerProfileTriggerId"[^>]*>([\s\S]{1,80}?)<\/a>/i.exec(html)
+    || /offer-display-feature-name="desktop-merchant-info"[\s\S]{0,400}?<span[^>]*class="[^"]*offer-display-feature-text-message[^"]*"[^>]*>([\s\S]{1,80}?)<\/span>/i.exec(html)
+    || /tabular-buybox-text[^>]*tabular-attribute-name="Sold by"[\s\S]{0,300}?<span[^>]*>([\s\S]{1,80}?)<\/span>/i.exec(html)
+    || /offer-display-feature-name="desktop-merchant-info"[\s\S]{0,600}?<a[^>]*>([\s\S]{1,80}?)<\/a>/i.exec(html)
+    || /Sold by[\s\S]{0,80}?<a[^>]*>([\s\S]{1,80}?)<\/a>/i.exec(html)
+    || /id="merchant-info"[^>]*>([\s\S]{0,250}?)<\/div>/i.exec(html);
+  let buyBoxSeller = stripHtml(sellerNameM?.[1] || '')
+    .replace(/^Sold by\s+/i, '')
+    .replace(/\s*and Fulfilled by Amazon.*$/i, '')
+    .replace(/\s*Ships from.*$/i, '')
+    .trim()
+    .slice(0, 80);
+  if (!buyBoxSeller && /ships from and sold by amazon/i.test(html)) buyBoxSeller = 'Amazon';
+  const buyBoxSellerId = sellerIdM ? sellerIdM[1].toUpperCase() : '';
+  return { buyBoxSeller, buyBoxSellerId };
+}
+
+function parseRatingBreakdown(html) {
+  const out = {};
+  const re = /(\d)\s+(?:stars?\s+represents?|Sterne?\s+machen|ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â©toiles?\s+reprÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â©sentent|estrellas?\s+representan|stelle?\s+rappresentano)\s+(\d{1,3})\s*%/gi;
+  let m;
+  while ((m = re.exec(html))) {
+    const star = m[1];
+    const pct = Math.min(100, Math.max(0, Number.parseInt(m[2], 10) || 0));
+    if (star >= '1' && star <= '5' && out[star] === undefined) out[star] = pct;
+  }
+  if (Object.keys(out).length === 0) {
+    const histBlock = (/id="histogramTable"[\s\S]{0,3500}?<\/table>/i.exec(html) || [])[0] || '';
+    const rowRe = /(\d)\s+star[\s\S]{0,400}?(\d{1,3})\s*%/gi;
+    while ((m = rowRe.exec(histBlock))) {
+      const star = m[1];
+      const pct = Math.min(100, Math.max(0, Number.parseInt(m[2], 10) || 0));
+      if (star >= '1' && star <= '5' && out[star] === undefined) out[star] = pct;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+function extractRanksFromText(text) {
+  const ranks = [];
+  const re = /(?:#|Nr\.?\s*|n[°º.]\s*)([\d,.]+)\s+(?:in|en|nel|dans)\s+([^(\n#]{2,70}?)(?=\s*(?:\(|#|Nr\.|n[°º.]|ASIN\b|Customer\b|Date\b|Manufacturer\b|$))/gi;
+  let m;
+  while ((m = re.exec(text)) && ranks.length < 4) {
+    const r = Number.parseInt(m[1].replace(/[^\d]/g, ''), 10) || 0;
+    const c = m[2].replace(/\s*\(See Top.*$/i, '').replace(/&#34;|&quot;/g, '"').replace(/\)+$/, '').trim().slice(0, 80);
+    if (r > 0 && r < 50_000_000 && c && !ranks.some((x) => x.category === c)) {
+      ranks.push({ rank: r, category: c });
+    }
+  }
+  return ranks;
+}
+
+function parseBsrRanksFromBlock(blockHtml) {
+  const ranks = [];
+  const liRe = /<li\b[^>]*>([\s\S]{0,1200}?)<\/li>/gi;
+  let lm;
+  while ((lm = liRe.exec(String(blockHtml || ''))) && ranks.length < 4) {
+    const text = cleanBsrHtml(lm[1]);
+    const rm = /(?:#|Nr\.?\s*|n[°º.]\s*)([\d,.]+)\s+(?:in|en|nel|dans)\s+([^(\n#]{2,80}?)(?=\s*(?:\(|$))/i.exec(text);
+    if (!rm) continue;
+    const rank = Number.parseInt(rm[1].replace(/[^\d]/g, ''), 10) || 0;
+    const category = rm[2].replace(/\s*\(See Top.*$/i, '').replace(/&#34;|&quot;/g, '"').replace(/\)+$/, '').trim().slice(0, 80);
+    if (rank > 0 && rank < 50_000_000 && category && !ranks.some((x) => x.category === category)) {
+      ranks.push({ rank, category });
+    }
+  }
+  return ranks.length > 0 ? ranks : extractRanksFromText(cleanBsrHtml(blockHtml));
+}
+
+function cleanBsrHtml(raw) {
+  return stripHtml(
+    String(raw || '')
+      .replace(/&#0*35;|&num;/gi, '#')
+      .replace(/&lrm;|&rlm;|&nbsp;/gi, ' ')
+  );
+}
+
+function parseSubBsr(html) {
+  const labelRe = /Best Sellers Rank|Bestseller-Rang|Classement des meilleures ventes|Classifica Bestseller|Clasificaci[o\u00f3]n en los m[a\u00e1]s vendidos|\u58f2\u308c\u7b4b\u30e9\u30f3\u30ad\u30f3\u30b0/gi;
+  let m;
+  let guard = 0;
+  let ranks = [];
+  while ((m = labelRe.exec(html)) && guard < 12) {
+    guard += 1;
+    const afterLabel = html.slice(m.index, m.index + 9000);
+    const tdM = /<\/th>\s*<td[^>]*>([\s\S]{0,4000}?)<\/td>/i.exec(afterLabel.slice(0, 1200));
+    const got = parseBsrRanksFromBlock(tdM ? tdM[1] : afterLabel);
+    if (got.length > 0) { ranks = got; break; }
+  }
+  if (ranks.length === 0) {
+    const di = html.search(/Product information|Product details|prodDetails|detailBullets|productDetails/i);
+    if (di >= 0) ranks = extractRanksFromText(cleanBsrHtml(html.slice(di, di + 60000)));
+  }
+  return {
+    bsr: ranks[0]?.rank || 0,
+    bsrCategory: ranks[0]?.category || '',
+    subBsr: ranks[1]?.rank || 0,
+    subCategory: ranks[1]?.category || '',
+  };
+}
+
+function parseBadges(html) {
+  const badges = [];
+  if (/Amazon's\s*Choice|ac-badge-rectangle/i.test(html)) badges.push("Amazon's Choice");
+  if (/p13n-best-seller-badge|#1\s+Best\s+Seller/i.test(html)) badges.push('Best Seller');
+  if (/Small\s+Business\s+badge|small-business-badge/i.test(html)) badges.push('Small Business');
+  if (/Climate\s+Pledge\s+Friendly/i.test(html)) badges.push('Climate Pledge');
+  return badges;
+}
+
+function parsePromoFields(html, price = 0) {
+  const couponM = /(?:Save|Apply)\s+(\d{1,2})%\s+(?:with\s+)?coupon|id="couponText[^"]*"[^>]*>[\s\S]{0,80}?(\d{1,2})%/i.exec(html);
+  let couponPct = couponM ? (Number.parseInt(couponM[1] || couponM[2], 10) || 0) : 0;
+  if (!couponPct && price > 0) {
+    const dollarM = /(?:Save|Apply)\s+\$(\d+(?:\.\d{1,2})?)\s+(?:with\s+)?coupon|id="couponText[^"]*"[^>]*>[\s\S]{0,80}?\$(\d+(?:\.\d{1,2})?)/i.exec(html);
+    const dOff = dollarM ? Number.parseFloat(dollarM[1] || dollarM[2]) : 0;
+    if (dOff > 0 && dOff < price) couponPct = Math.min(90, Math.max(1, Math.round((dOff / price) * 100)));
+  }
+  const hasDeal = />\s*(?:Limited\s+time\s+deal|Lightning\s+Deal|Deal\s+of\s+the\s+Day|Black\s+Friday\s+Deal|Prime\s+Big\s+Deal)\s*</i.test(html);
+  const snsM = /Subscribe\s*(?:&amp;|&)\s*Save[\s\S]{0,160}?(\d{1,2})%/i.exec(html);
+  const snsPct = snsM ? (Number.parseInt(snsM[1], 10) || 0) : 0;
+  return { couponPct, hasDeal, snsPct };
+}
+
+function parseDimensionsAndIds(html) {
+  const dimM = /(?:Product\s+Dimensions|Package\s+Dimensions|Item\s+Dimensions)[\s\S]{0,220}?>\s*([\d.]+(?:&#34;|&quot;|["\u201d])?[LWDH]?\s*[x\u00d7]\s*[\d.]+(?:&#34;|&quot;|["\u201d])?[LWDH]?(?:\s*[x\u00d7]\s*[\d.]+(?:&#34;|&quot;|["\u201d])?[LWDH]?)?\s*(?:inches|in|cm|mm)?)(?:\s*;[^<]{0,40})?\s*</i.exec(html);
+  let dimensions = dimM ? stripHtml(dimM[1]).replace(/&#34;|&quot;/g, '"').trim().slice(0, 60) : '';
+  if (!dimensions) {
+    const dimFallback = /(?:Product|Package|Item|Assembled\s+Product)\s+Dimensions[\s\S]{0,350}?>\s*([\d.]+[^<]{2,45}?(?:inches|in|cm|mm|"))\s*</i.exec(html);
+    if (dimFallback) dimensions = stripHtml(dimFallback[1]).replace(/&#34;|&quot;/g, '"').trim().slice(0, 60);
+  }
+  const modelM = /(?:Item\s+model\s+number|Model\s+Number)[\s\S]{0,140}?>\s*([A-Za-z0-9][A-Za-z0-9 \-_.\/]{0,38}[A-Za-z0-9])\s*</i.exec(html);
+  const modelNumber = modelM ? stripHtml(modelM[1]).slice(0, 40) : '';
+  const upcM = /\b(?:UPC|EAN|GTIN|Global\s+Trade\s+Identification\s+Number)\b[\s\S]{0,140}?>\s*(\d{8,14})\s*</i.exec(html);
+  const upcEan = upcM ? upcM[1] : '';
+  return { dimensions, modelNumber, upcEan };
+}
+
+function parseListingMedia(html) {
+  const bulletsBlock = (/id="feature-bullets"[\s\S]{0,5000}?<\/div>/i.exec(html) || [])[0]
+    || (/id="productFactsDesktopExpander"[\s\S]{0,6000}?<\/ul>/i.exec(html) || [])[0]
+    || '';
+  const bulletCount = (bulletsBlock.match(/<li[^>]*>/gi) || []).length;
+  const imgMatches = html.match(/"hiRes"\s*:\s*"https:\/\/[^"]+"/gi) || [];
+  const imageCount = imgMatches.length > 0
+    ? new Set(imgMatches).size
+    : (html.match(/class="[^"]*imageThumbnail[^"]*"/gi) || []).length;
+  const hasVideo = /"videoCount"\s*:\s*[1-9]|"videos"\s*:\s*\[\s*\{|"isVideo"\s*:\s*true|data-video-url="https:/i.test(html);
+  return { bulletCount, imageCount, hasVideo };
+}
+
+function parseChildAsins(html, selfAsin) {
+  const matches = html.match(/data-defaultasin="([A-Z0-9]{10})"/gi) || [];
+  const jsonMatches = html.match(/"asin"\s*:\s*"([A-Z0-9]{10})"/gi) || [];
+  const all = [...matches.map((x) => x.slice(-11, -1)), ...jsonMatches.map((x) => x.slice(-11, -1))]
+    .map((a) => a.toUpperCase())
+    .filter((a) => a !== selfAsin);
+  return [...new Set(all)].slice(0, 20);
+}
+
+const stripHtml = (s) => String(s || '').replace(/<[^>]+>/g, ' ').replace(/&amp;/g, '&').replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/\s+/g, ' ').trim();
+function parseBoughtCount(text) {
+  const raw = String(text || '');
+  const spBlock = /id="social-proofing-faceout-title-tk_bought"[\s\S]{0,400}?<\/div>/i.exec(raw)?.[0]
+    || /id="social-proofing-faceout-title-tk_bought"[\s\S]{0,400}/i.exec(raw)?.[0]
+    || '';
+  const candidates = spBlock ? [stripHtml(spBlock), stripHtml(raw)] : [raw, stripHtml(raw)];
+  for (const src of candidates) {
+    const m = /(\d+(?:\.\d+)?)\s*([kKmM])?\+?\s+bought\s+in\s+past\s+month/i.exec(src);
+    if (!m) continue;
+    const n = Number.parseFloat(m[1]) || 0;
+    const mul = m[2] ? (m[2].toLowerCase() === 'm' ? 1_000_000 : 1_000) : 1;
+    return Math.round(n * mul);
+  }
+  return null;
+}
+
+function parseBulletTexts(html) {
+  const block = (/id="feature-bullets"[\s\S]{0,6000}?<\/ul>/i.exec(html) || [])[0]
+    || (/id="productFactsDesktopExpander"[\s\S]{0,6000}?<\/ul>/i.exec(html) || [])[0]
+    || '';
+  if (!block) return [];
+  const items = [...block.matchAll(/<li[^>]*>[\s\S]{0,60}?<span[^>]*class="[^"]*a-list-item[^"]*"[^>]*>([\s\S]*?)<\/span>[\s\S]{0,40}?<\/li>/gi)];
+  return items
+    .map((m) => stripHtml(m[1]).replace(/&#34;|&quot;/g, '"').slice(0, 220))
+    .filter((t) => t.length >= 8 && !/^make sure this fits/i.test(t))
+    .slice(0, 5);
+}
+
+function parseShippingAndPrime(html) {
+  const shipM = /id="(?:mir-layout-DELIVERY_BLOCK|deliveryBlockMessage)"[\s\S]{0,1500}/i.exec(html);
+  const shipTxt = stripHtml(shipM?.[0] || '');
+  const isPrime = /a-icon-prime|"isPrime"\s*:\s*true|"isPrimeEligible"\s*:\s*true|aria-label="Amazon Prime"|prime-badge/i.test(html)
+    || /Prime\s+members|Free\s+delivery[\s\S]{0,80}?Prime/i.test(shipTxt);
+  const free = /FREE\s+(?:delivery|shipping|returns)/i.test(shipTxt);
+  let shippingInfo = '';
+  if (isPrime && free) shippingInfo = 'Prime Free Delivery';
+  else if (isPrime) shippingInfo = 'Prime';
+  else if (free) shippingInfo = 'Free Delivery';
+  return { isPrime, shippingInfo };
+}
+
+function parsePriceRange(html) {
+  const matches = [...html.matchAll(/"priceAmount"\s*:\s*(\d+(?:\.\d{1,2})?)/gi)];
+  const vals = matches
+    .map((m) => Number.parseFloat(m[1]))
+    .filter((n) => Number.isFinite(n) && n > 0 && n < 20000);
+  if (vals.length < 2) return null;
+  const min = Math.min(...vals);
+  const max = Math.max(...vals);
+  return max > min ? { min, max } : null;
+}
+
+function parseItemHighlights(html) {
+  const block = (/id="productOverview_feature_div"[\s\S]{0,5000}?<\/table>/i.exec(html) || [])[0] || '';
+  if (!block) return [];
+  const rows = [...block.matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/gi)];
+  const out = [];
+  for (const r of rows) {
+    const tds = [...r[1].matchAll(/<td[^>]*>([\s\S]*?)<\/td>/gi)].map((x) => stripHtml(x[1]));
+    if (tds.length >= 2 && tds[0] && tds[1]) {
+      out.push(`${tds[0]}: ${tds[1]}`.replace(/&#34;|&quot;/g, '"').slice(0, 80));
+    }
+    if (out.length >= 5) break;
+  }
+  return out;
+}
+
+function parseAvailability(html) {
+  const blockA = stripHtml((/id="availability"[\s\S]{0,2000}/i.exec(html) || [])[0] || '');
+  const blockB = stripHtml((/id="availabilityInsideBuyBox_feature_div"[\s\S]{0,2000}/i.exec(html) || [])[0] || '');
+  const block = `${blockA} ${blockB}`.trim();
+  const hay = block || html.slice(0, 120000);
+  const lowM = /Only\s+(\d+)\s+left\s+in\s+stock|Nur\s+noch\s+(\d+)\s+auf\s+Lager|Il\s+ne\s+reste\s+plus\s+que\s+(\d+)|Solo\s+queda\(n\)\s+(\d+)|Disponibilit[ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â a]:\s*solo\s+(\d+)|ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¦ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â®ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¹ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â£ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â (\d+)ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â§ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¹/i.exec(hay);
+  if (lowM) {
+    const qty = Number.parseInt(lowM[1] || lowM[2] || lowM[3] || lowM[4] || lowM[5] || lowM[6], 10) || null;
+    return { stockStatus: 'low_stock', stockQty: qty };
+  }
+  if (/Currently\s+unavailable|Out\s+of\s+stock|Temporarily\s+out\s+of\s+stock|Derzeit\s+nicht\s+verf[ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¼u]gbar|Actuellement\s+indisponible|No\s+disponible|Attualmente\s+non\s+disponibile|ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â§ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚ÂÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¾ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¥ÃƒÆ’Ã¢â‚¬Â¦ÃƒÂ¢Ã¢â€šÂ¬Ã…â€œÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¨ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¥ÃƒÆ’Ã¢â‚¬Â¦ÃƒÂ¢Ã¢â€šÂ¬Ã…â€œÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¨ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¥ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚ÂºÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â«ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¥ÃƒÆ’Ã¢â‚¬Â¹ÃƒÂ¢Ã¢â€šÂ¬Ã‚Â ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¡ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â£ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Â¦ÃƒÂ¢Ã¢â€šÂ¬Ã¢â€žÂ¢/i.test(block)) {
+    return { stockStatus: 'out_of_stock', stockQty: 0 };
+  }
+  if (/Pre-?order|This\s+item\s+will\s+be\s+released/i.test(block)) {
+    return { stockStatus: 'preorder', stockQty: null };
+  }
+  if (/In\s+Stock|Usually\s+ships\s+within|Auf\s+Lager|En\s+stock|Disponibilit[ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â a]\s+immediata|ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¥ÃƒÆ’Ã¢â‚¬Â¦ÃƒÂ¢Ã¢â€šÂ¬Ã…â€œÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¨ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¥ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚ÂºÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â«ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â£ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚ÂÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â£ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Â¦Ãƒâ€šÃ‚Â /i.test(block)) {
+    return { stockStatus: 'in_stock', stockQty: null };
+  }
+  return { stockStatus: '', stockQty: null };
+}
+const parseNum = (s) => {
+  const m = String(s || '').replace(/[^\d.,]/g, '').match(/(\d[\d,]*)(?:\.(\d{1,2}))?/);
+  return m ? (Number.parseFloat(`${m[1].replace(/,/g, '')}.${m[2] || '0'}`) || 0) : 0;
+};
+
+function storeCookies(state, host, res) {
+  state.cookies = state.cookies || {};
+  const jar = state.cookies[host] || {};
+  const rawList = typeof res.headers.getSetCookie === 'function'
+    ? res.headers.getSetCookie()
+    : (res.headers.get('set-cookie') ? [res.headers.get('set-cookie')] : []);
+  for (const item of rawList) {
+    const pair = String(item || '').split(';')[0].trim();
+    const eq = pair.indexOf('=');
+    if (eq > 0) {
+      const name = pair.slice(0, eq).trim();
+      const val = pair.slice(eq + 1).trim();
+      if (val && val !== '-' && val !== '""') jar[name] = val;
+    }
+  }
+  state.cookies[host] = jar;
+}
+
+function cookieHeader(state, host) {
+  const jar = state.cookies?.[host];
+  if (!jar || typeof jar !== 'object') return '';
+  return Object.entries(jar).map(([k, v]) => `${k}=${v}`).join('; ');
+}
+
+const US_ZIP_POOL = String(process.env.US_ZIP_POOL || '10001,90001,33101,60601,75201,98101')
+  .split(',')
+  .map((z) => z.trim())
+  .filter((z) => /^\d{5}$/.test(z));
+
+function pickUsDeliveryZip(state, host) {
+  const adminPool = Array.isArray(state?.adminControls?.zipPool) ? state.adminControls.zipPool.filter((z) => /^\d{5}$/.test(String(z))) : [];
+  const pool = adminPool.length ? adminPool : (US_ZIP_POOL.length ? US_ZIP_POOL : ['10001']);
+  state.deliveryZip = state.deliveryZip && typeof state.deliveryZip === 'object' ? state.deliveryZip : {};
+  const existing = state.deliveryZip[host];
+  if (existing && /^\d{5}$/.test(String(existing))) return String(existing);
+  const chosen = pool[Math.floor(Math.random() * pool.length)];
+  state.deliveryZip[host] = chosen;
+  return chosen;
+}
+
+async function ensureUsZipSession(state, host, warmupHtml = '') {
+  if (!/(?:^|\.)amazon\.com$/i.test(String(host || ''))) return false;
+  state.deliveryZipSet = state.deliveryZipSet && typeof state.deliveryZipSet === 'object' ? state.deliveryZipSet : {};
+  if (state.deliveryZipSet[host]) return true;
+  const zip = pickUsDeliveryZip(state, host);
+  const csrf = /name="anti-csrftoken-a2z"\s+value="([^"]+)"/i.exec(warmupHtml)?.[1]
+    || /"anti-csrftoken-a2z"\s*:\s*"([^"]+)"/i.exec(warmupHtml)?.[1]
+    || /id="glowValidationToken"[^>]*value="([^"]+)"/i.exec(warmupHtml)?.[1]
+    || '';
+  const body = new URLSearchParams({
+    locationType: 'LOCATION_INPUT',
+    zipCode: zip,
+    deviceType: 'web',
+    storeContext: 'generic',
+    pageType: 'Gateway',
+    actionSource: 'glow',
+  });
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), 15_000);
+  try {
+    const res = await fetch(`https://${host}/portal-migration/hz/glow/address-change?actionSource=glow`, {
+      method: 'POST',
+      headers: {
+        'User-Agent': state.ua || USER_AGENTS[0],
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'Accept': 'text/html,*/*;q=0.8',
+        'Accept-Language': 'en-US,en;q=0.9',
+        'Origin': `https://${host}`,
+        'Referer': `https://${host}/`,
+        'X-Requested-With': 'XMLHttpRequest',
+        ...(cookieHeader(state, host) ? { 'Cookie': cookieHeader(state, host) } : {}),
+        ...(csrf ? { 'anti-csrftoken-a2z': csrf } : {}),
+      },
+      body: body.toString(),
+      signal: ctrl.signal,
+    });
+    storeCookies(state, host, res);
+    const text = await res.text();
+    const ok = res.ok && /"isValidAddress"\s*:\s*1|"isAddressUpdated"\s*:\s*1/i.test(text);
+    if (ok) {
+      state.deliveryZipSet[host] = Date.now();
+      logLine(`US_ZIP_SET host=${host} zip=${zip}`);
+    }
+    return ok;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+async function fetchAmazon(url, state) {
+  const u = new URL(url);
+  const host = u.hostname;
+  if (!state.ua) state.ua = USER_AGENTS[0];
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), 14000);
+  try {
+    const headers = {
+      'User-Agent': state.ua,
+      'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+      'Accept-Language': 'en-US,en;q=0.9',
+      'Referer': `https://${host}/`,
+      'Sec-Ch-Ua': '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
+      'Sec-Ch-Ua-Mobile': '?0',
+      'Sec-Ch-Ua-Platform': '"Windows"',
+      'Sec-Fetch-Dest': 'document',
+      'Sec-Fetch-Mode': 'navigate',
+      'Sec-Fetch-Site': 'same-origin',
+      'Upgrade-Insecure-Requests': '1',
+    };
+    const ck = cookieHeader(state, host);
+    if (ck) headers['Cookie'] = ck;
+
+    const res = await fetch(url, { headers, signal: ctrl.signal });
+    storeCookies(state, host, res);
+
+    if (res.status === 429 || res.status === 503) return { blocked: true, status: res.status, html: '' };
+    if (!res.ok) return { blocked: false, status: res.status, html: '' };
+    const html = await res.text();
+    if (!html || /validateCaptcha|Type the characters you see|sorry, we just need to make sure you're not a robot/i.test(html)) {
+      state.captchaCount = Number(state.captchaCount || 0) + 1;
+      state.lastError = `captcha:${host}`;
+      return { blocked: true, status: 'captcha', html: '' };
+    }
+    return { blocked: false, status: res.status, html };
+  } catch (err) {
+    return { blocked: false, status: err?.name || 'err', html: '' };
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+function parseMainPrice(html) {
+  // Prefer actual DOM containers (never JSON script strings like {"dtu":"corePriceDisplay_desktop_feature_div"})
+  const containers = [
+    /id="corePriceDisplay_desktop_feature_div"[\s\S]{0,6000}/i.exec(html)?.[0],
+    /id="corePrice_desktop"[\s\S]{0,5000}/i.exec(html)?.[0],
+    /id="apex_desktop"[\s\S]{0,5000}/i.exec(html)?.[0],
+    /id="desktop_buybox"[\s\S]{0,5000}/i.exec(html)?.[0],
+    /id="olpLinkWidget_feature_div"[\s\S]{0,2500}/i.exec(html)?.[0],
+  ].filter(Boolean);
+
+  for (const box of containers) {
+    // 1. Best: a-price-whole + a-price-fraction (preserves decimal point even when a-offscreen drops it!)
+    const wf = /class="a-price-whole"[^>]*>\s*([\d,]+)[\s\S]{0,160}?class="a-price-fraction"[^>]*>\s*(\d{2})/i.exec(box);
+    if (wf) {
+      const val = Number.parseFloat(`${wf[1].replace(/,/g, '')}.${wf[2]}`);
+      if (Number.isFinite(val) && val > 0 && val < 20000) return +val.toFixed(2);
+    }
+    // 2. Fallback: a-offscreen INSIDE main container ONLY if it has a decimal point
+    const off = /class="a-price[^"]*"[\s\S]{0,200}?class="a-offscreen"[^>]*>\s*[$ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â£ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¹ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¥]?\s*([\d,]+\.\d{2})\s*</i.exec(box);
+    if (off) {
+      const val = Number.parseFloat(off[1].replace(/,/g, ''));
+      if (Number.isFinite(val) && val > 0 && val < 20000) return +val.toFixed(2);
+    }
+  }
+  // 3. Last fallback: structured JSON priceAmount
+  const jm = /"priceAmount"\s*:\s*(\d+(?:\.\d{1,2})?)/i.exec(html);
+  if (jm) {
+    const val = Number.parseFloat(jm[1]);
+    if (Number.isFinite(val) && val > 0 && val < 20000) return +val.toFixed(2);
+  }
+  return 0;
+}
+
+function parseListPrice(html) {
+  const coreRaw = /id="corePriceDisplay_desktop_feature_div"[\s\S]{0,6000}/i.exec(html)?.[0]
+    || /id="corePrice_desktop"[\s\S]{0,6000}/i.exec(html)?.[0]
+    || /id="corePrice_feature_div"[\s\S]{0,6000}/i.exec(html)?.[0]
+    || '';
+  if (!coreRaw) return 0;
+  const core = coreRaw
+    .replace(/<svg\b[\s\S]*?<\/svg>/gi, ' ')
+    .replace(/<script\b[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style\b[\s\S]*?<\/style>/gi, ' ');
+  const m = /class="basisPrice"[\s\S]{0,300}?class="a-offscreen"[^>]*>\s*[$\u00a3\u20ac\u20b9\u00a5]\s*([\d,]+\.\d{2})\s*</i.exec(core)
+    || /data-a-strike="true"[\s\S]{0,200}?class="a-offscreen"[^>]*>\s*[$\u00a3\u20ac\u20b9\u00a5]\s*([\d,]+\.\d{2})\s*</i.exec(core);
+  if (!m) return 0;
+  const val = Number.parseFloat(m[1].replace(/,/g, ''));
+  return Number.isFinite(val) && val > 0 && val < 20000 ? +val.toFixed(2) : 0;
+}
+function extractCategoryNodes(html, origin) {
+  const seen = new Set();
+  const nodes = [];
+  const bsRe = /\/(?:gp\/bestsellers|zgbs)\/([a-z0-9-]+)\/(\d{5,14})\b/gi;
+  let m;
+  while ((m = bsRe.exec(html)) && nodes.length < 12) {
+    const dept = m[1].toLowerCase();
+    const id = m[2];
+    if (/^(books|digital-text|kindle|audible|movies-tv|music|gift-cards|magazines|mobile-apps)$/.test(dept)) continue;
+    if (!seen.has(id)) {
+      seen.add(id);
+      nodes.push({ nodeId: id, url: `${origin}/gp/bestsellers/${dept}/${id}` });
+    }
+  }
+  const bcBlock = /id="wayfinding-breadcrumbs_feature_div"[\s\S]{0,4000}/i.exec(html)?.[0] || '';
+  const refBlock = /id="s-refinements"[\s\S]{0,12000}/i.exec(html)?.[0] || '';
+  const nodeRe = /[?&]node=(?:%3A|:)?(\d{5,14})\b|[?&]rh=n(?:%3A|:)(\d{5,14})\b/gi;
+  const linkRe = /href="([^"]+)"/gi;
+  for (const src of [bcBlock, refBlock]) {
+    let link;
+    while ((link = linkRe.exec(src)) && nodes.length < 12) {
+      const normalizedLink = link[1].replace(/&amp;/gi, '&');
+      nodeRe.lastIndex = 0;
+      m = nodeRe.exec(normalizedLink);
+      if (!m) continue;
+      const id = m[1] || m[2];
+      if (!seen.has(id)) {
+        seen.add(id);
+        nodes.push({ nodeId: id, url: `${origin}/s?rh=n%3A${id}&s=exact-aware-popularity-rank` });
+      }
+    }
+  }
+  return nodes;
+}
+
+const ISBN10_PATTERN = /^[0-9]{9}[0-9X]$/;
+const NON_FBA_CATEGORY = /^(books|kindle store|kindle ebooks?|audible.*|digital music|movies & tv|prime video|apps & games|gift cards|magazine subscriptions|amazon devices)(\s*>|$)|\b(kindle store|kindle ebooks?|audible audiobooks?)\b/i;
+const NON_FBA_TITLE = /\[(dvd|blu-ray|4k|vhs|audio\s*cd|cd|vinyl|mp3|kindle|paperback|hardcover|audiobook)\]|\b(kindle edition|audible audiobook|audio cd|blu-ray|a memoir of)\b/i;
+const NON_FBA_PATH = /\/(?:books|kindle-store|digital-text|audible|ebooks?|gift-cards|magazines|mobile-apps)(?:\/|$|\?)/i;
+
+// Placeholder / keyword-derived labels that must never be stored as a real category.
+const PLACEHOLDER_CATEGORY_RE = /^(?:search\s*:.*|best\s*sellers?|amazon\s*best\s*sellers?|results?|departments?|see\s+all|any\s+department)$/i;
+function isRealCategoryLabel(raw) {
+  const s = stripHtml(raw).replace(/\s+/g, ' ').trim();
+  if (s.length < 2 || s.length > 120) return false;
+  if (PLACEHOLDER_CATEGORY_RE.test(s)) return false;
+  if (/^Search:/i.test(s)) return false;
+  return true;
+}
+
+function isNonFbaSkip({ asin = '', category = '', title = '', url = '' } = {}) {
+  if (asin && ISBN10_PATTERN.test(String(asin).trim().toUpperCase())) return true;
+  if (category && NON_FBA_CATEGORY.test(String(category).trim())) return true;
+  if (title && NON_FBA_TITLE.test(String(title).trim())) return true;
+  if (url && NON_FBA_PATH.test(String(url))) return true;
+  return false;
+}
+
+// Halal/business scanning filters (approach B: core blacklist + contextual phrases).
+const HALAL_STRICT = String(process.env.HALAL_STRICT ?? '1') !== '0';
+const MIN_PRICE_CENTS = Math.max(0, Number(process.env.MIN_PRICE_CENTS ?? 100) || 0);
+const MAX_PRICE_CENTS = Math.max(1, Number(process.env.MAX_PRICE_CENTS ?? 1_000_000) || 1_000_000);
+const FRESH_TTL_MS = 7 * 24 * 3600 * 1000;
+
+const HALAL_CORE_RE = new RegExp([
+  '\\b(?:wine(?!\\s*(?:red|colou?r|tone))|beer(?:s)?|whisk(?:e)?y|vodka|rum|tequila|champagne|brandy|liquor|bourbon|scotch|alcoholic|cocktail shaker|beer mug|champagne flute|beer glass(?:es)?)\\b',
+  '\\b(?:pork|bacon|lard|prosciutto|pepperoni|salami|carmine)\\b',
+  '\\b(?:cigarette(?:s)?|cigar(?:s)?|tobacco|vape|vaping|e-cigarette(?:s)?|e-cig|nicotine|bong(?:s)?|cannabis|marijuana|thc|cbd(?: oil)?|rolling papers?|ashtray(?:s)?|hookah(?:s)?|shisha)\\b',
+  '\\b(?:sex toys?|vibrator(?:s)?|dildo(?:s)?|erotic|erotica|porn(?:ography)?|nsfw|bdsm|bondage|fetish|adult novelty|stripper|butt plug|masturbator|fleshlight)\\b',
+  '\\b(?:casino|roulette|blackjack|slot machines?|gambling|lottery|tarot|ouija|witchcraft|spell casting|horoscope|astrology|palm reading)\\b',
+  '\\b(?:statue of (?:buddha|jesus|ganesh|shiva|krishna|mary|hanuman|lakshmi|vishnu)|buddha statue|hindu god|jesus statue|mary statue|religious statues?|pagan|sacrificial)\\b',
+].join('|'), 'i');
+
+const HALAL_CONTEXT_RE = new RegExp([
+  '\\b(?:hip flask|liquor flask|whiskey flask|whisky flask|alcohol flask|pocket flask|flask with funnel)\\b',
+  '\\b(?:gin glasses?|gin and tonic|gin & tonic|gin bottle|dry gin|london dry gin|gin set|sloe gin)\\b',
+  '\\b(?:sake sets?|sake cups?|sake bottles?|sake glasses?|sake warmer|japanese sake|junmai|daiginjo|honjozo)\\b',
+  '\\b(?:hard cider|alcoholic cider|cider making|home brew cider|homebrew cider)\\b',
+  '\\b(?:cigar lighter|pipe lighter|torch lighter|butane lighter|jet lighter|windproof lighter|lighter fluid|lighter refill|electric lighter|flint lighter)\\b',
+  '\\b(?:prayer altar|home altar|altar cloth(?:s)?|altar candles?|altar set|altar table|altar kit|altar bells?|buddhist altar|church altar)\\b',
+  '\\b(?:buddha idol|hindu idol|idol statue|idol figurine|religious idol|ganesh idol|idol worship|prayer statue)\\b',
+  '\\bham\\b(?!\\s+(?:radio|antenna|transceiver|operator|club|repeater))',
+  '\\b(?:poker chips?|poker cards?|poker set|poker table|poker game|texas holdem|strip poker)\\b',
+  '\\b(?:rosary beads?|rosary necklace|rosary bracelet|prayer beads|tasbih|crucifix necklace|crucifix pendant|wall crucifix|crucifix set)\\b',
+  '\\b(?:sexy lingerie|erotic lingerie|explicit lingerie|seductive lingerie)\\b',
+  '\\b(?:weed grinder|weed pipe|weed stash|weed edibles|smoking weed)\\b',
+].join('|'), 'i');
+
+const HALAL_CATEGORY_RE = /(beer,?\s*wine\s*&\s*spirits|alcoholic beverages?|wine making|beer brewing|home\s*brew|bar\s*&\s*wine tools|\bwine\b|\bbeer\b|\bwhisk(?:e)?y\b|\bvodka\b|\bliquor\b|\bchampagne\b|\btobacco\b|\bcigars?\b|\bhookah|\bvaping\b|\be-?cigarette|\badult novelty|\bsexual wellness|\berotica\b|\bcasino\b|\bgambling\b|\bpoker\b|\bpork\b|\bbacon\b|\bham\b|\bgelatin|\breligious (?:statues?|figurines?|items?)|statues?\s*&\s*figurines?|\btarot\b|\bastrology\b|\bhoroscope\b|\boccult\b|\bspirits\b)/i;
+
+function isHalalBlocked({ title = '', bullets = [], description = '', category = '', categoryPath = '' } = {}) {
+  if (!HALAL_STRICT) return false;
+  const catText = `${category || ''} ${categoryPath || ''}`.trim();
+  if (catText && HALAL_CATEGORY_RE.test(catText)) return true;
+  const bulletText = Array.isArray(bullets) ? bullets.join(' ') : String(bullets || '');
+  let text = [title, bulletText, description].filter(Boolean).join(' \n ').toLowerCase();
+  if (!text) return false;
+  text = text.replace(/\balcohol[- ]free\b/g, '');
+  if (HALAL_CORE_RE.test(text)) return true;
+  if (HALAL_CONTEXT_RE.test(text)) return true;
+  if (/\bgelatin(?:e|es)?\b/.test(text) && !/\b(?:halal|vegan|plant[- ]based|vegetarian|agar[- ]agar|pectin)\b/.test(text)) return true;
+  if (/\brennet\b/.test(text) && !/\b(?:vegetable|microbial|plant[- ]based|vegetarian|non[- ]animal)\b[\s\w-]{0,20}\brennet\b/.test(text)) return true;
+  return false;
+}
+
+function isPriceInBounds(price) {
+  const cents = Math.round((Number(price) || 0) * 100);
+  if (!(cents > 0)) return true;
+  return cents >= MIN_PRICE_CENTS && cents <= MAX_PRICE_CENTS;
+}
+
+function isMarketPinned(market, state) {
+  const pin = String(state?.adminControls?.marketPin || '').toUpperCase();
+  if (!pin) return true;
+  return String(market || '').toUpperCase() === pin;
+}
+
+function isFreshAsin(asin, state, now = Date.now()) {
+  const t = Number(state?.visited?.[asin] || 0);
+  return !t || now - t >= FRESH_TTL_MS;
+}
+
+function detailStateKey(asin, market = 'US') {
+  return `${String(market || 'US').toUpperCase()}:${String(asin || '').toUpperCase()}`;
+}
+
+function isFreshDetailAsin(asin, state, now = Date.now(), market = 'US') {
+  const t = Number(state?.detailVisited?.[detailStateKey(asin, market)] || 0);
+  return !t || now - t >= FRESH_TTL_MS;
+}
+
+const DETAIL_RETRY_MS = 24 * 60 * 60 * 1000;
+const DELTA_SKIP_TTL_MS = 24 * 60 * 60 * 1000;
+const LAST_POSTED_MAX = 5000;
+
+function shouldSkipDeltaPost(item, state, now = Date.now(), market = 'US') {
+  if (!item?.asin || !state?.lastPosted) return false;
+  const prev = state.lastPosted[detailStateKey(item.asin, market)];
+  if (!prev || !prev.t || now - Number(prev.t) >= DELTA_SKIP_TTL_MS) return false;
+  const curNode = String(item.browseNodeId || '').trim();
+  const curCat = String(item.category || '').trim();
+  const curPrice = Number(item.offerPrice ?? item.price ?? 0) || 0;
+  const curBsr = Number(item.bsr || 0) || 0;
+  const curRev = Number(item.reviewCount || 0) || 0;
+  const curStock = String(item.stockStatus || '').trim();
+  const curBought = item.boughtPastMonth === null || item.boughtPastMonth === undefined ? null : Number(item.boughtPastMonth);
+  if (curNode && !prev.n) return false;
+  if (curCat && !prev.c) return false;
+  if (curBought !== null && (prev.m === null || prev.m === undefined)) return false;
+  if (curStock !== String(prev.s || '')) return false;
+  const prevP = Number(prev.p || 0) || 0;
+  if (curPrice !== prevP) {
+    if (prevP <= 0 || curPrice <= 0) return false;
+    if (Math.abs(curPrice - prevP) / prevP > 0.05) return false;
+  }
+  const prevB = Number(prev.b || 0) || 0;
+  if (curBsr !== prevB) {
+    if (prevB <= 0 || curBsr <= 0) return false;
+    if (Math.abs(curBsr - prevB) / prevB > 0.10) return false;
+  }
+  const prevR = Number(prev.r || 0) || 0;
+  if (curRev !== prevR) {
+    if (prevR <= 0 || curRev <= 0) return false;
+    if (Math.abs(curRev - prevR) / prevR > 0.02) return false;
+  }
+  return true;
+}
+
+function recordLastPosted(item, state, now = Date.now(), market = 'US') {
+  if (!item?.asin) return;
+  state.lastPosted = state.lastPosted && typeof state.lastPosted === 'object' ? state.lastPosted : {};
+  const key = detailStateKey(item.asin, market);
+  state.lastPosted[key] = {
+    p: Number(item.offerPrice ?? item.price ?? 0) || 0,
+    b: Number(item.bsr || 0) || 0,
+    r: Number(item.reviewCount || 0) || 0,
+    s: String(item.stockStatus || '').trim(),
+    n: String(item.browseNodeId || '').trim(),
+    c: String(item.category || '').trim(),
+    m: item.boughtPastMonth === null || item.boughtPastMonth === undefined ? null : Number(item.boughtPastMonth),
+    t: now,
+  };
+  const keys = Object.keys(state.lastPosted);
+  if (keys.length > LAST_POSTED_MAX) {
+    for (let i = 0; i < keys.length - LAST_POSTED_MAX; i++) delete state.lastPosted[keys[i]];
+  }
+}
+function hasRequiredBasicDetails(product) {
+  return Boolean(String(product?.brand || '').trim())
+    && Boolean(String(product?.category || '').trim())
+    && Number(product?.bsr) > 0;
+}
+
+function hasCatalogCategory(item) {
+  return Boolean(String(item?.category || '').trim());
+}
+
+function isCatalogItemEligible(item) {
+  return Boolean(item?.asin && hasCatalogCategory(item));
+}
+
+function applyDetailCategoryFallback(product, state, market = 'US') {
+  if (!product || String(product.category || '').trim()) return product;
+  const key = detailStateKey(product.asin, market);
+  const fallback = state?.detailCategoryFallbacks?.[key];
+  if (!fallback || typeof fallback !== 'object') return product;
+  return {
+    ...product,
+    category: String(fallback.category || '').trim(),
+    ...(String(product.rootCategory || '').trim() || !fallback.rootCategory ? {} : { rootCategory: String(fallback.rootCategory).trim() }),
+    ...(String(product.categoryPath || '').trim() || !fallback.categoryPath ? {} : { categoryPath: String(fallback.categoryPath).trim() }),
+    ...(String(product.browseNodeId || '').trim() || !fallback.browseNodeId ? {} : { browseNodeId: String(fallback.browseNodeId).trim() }),
+  };
+}
+
+function shouldCollectBasicDetail(asin, state, now = Date.now(), market = 'US') {
+  const key = detailStateKey(asin, market);
+  const deadAt = Number(state?.deadAsins?.[key] || state?.deadAsins?.[asin] || 0);
+  if (deadAt && now - deadAt < FRESH_TTL_MS) return false;
+  if (!isFreshDetailAsin(asin, state, now, market)) return false;
+  const attemptedAt = Number(state?.detailAttempted?.[key] || 0);
+  return !attemptedAt || now - attemptedAt >= DETAIL_RETRY_MS;
+}
+
+function enqueueDetailAsins(queue, items, market, state, now = Date.now(), maxItems = 2500) {
+  const existing = Array.isArray(queue) ? queue : [];
+  const cap = Math.max(0, Math.floor(Number(maxItems) || 0));
+  const queued = new Set(existing.map((value) => String(value || '')));
+  const additions = [];
+  state.detailCategoryFallbacks = state.detailCategoryFallbacks && typeof state.detailCategoryFallbacks === 'object'
+    ? state.detailCategoryFallbacks
+    : {};
+  for (const item of Array.isArray(items) ? items : []) {
+    const asin = String(item?.asin || '').trim().toUpperCase();
+    if (!/^[A-Z0-9]{10}$/.test(asin) || !shouldCollectBasicDetail(asin, state, now, market)) continue;
+    const key = `${String(market || 'US').toUpperCase()}:${asin}`;
+    const category = String(item?.category || '').trim();
+    if (category) {
+      state.detailCategoryFallbacks[key] = {
+        category: category.slice(0, 80),
+        rootCategory: String(item?.rootCategory || '').trim().slice(0, 80),
+        categoryPath: String(item?.categoryPath || '').trim().slice(0, 220),
+        browseNodeId: String(item?.browseNodeId || '').trim().slice(0, 14),
+        capturedAt: now,
+      };
+      const keys = Object.keys(state.detailCategoryFallbacks);
+      if (keys.length > 5000) delete state.detailCategoryFallbacks[keys[0]];
+    }
+    if (queued.has(key)) continue;
+    queued.add(key);
+    additions.push(key);
+  }
+  return [...additions, ...existing].slice(0, cap);
+}
+
+function parseDescriptionText(html) {
+  const block = (/id="productDescription"[\s\S]{0,8000}?<\/div>/i.exec(html) || [])[0]
+    || (/id="bookDescription_feature_div"[\s\S]{0,6000}?<\/div>/i.exec(html) || [])[0]
+    || '';
+  return stripHtml(block).slice(0, 3000);
+}
+
+function parsePage(url, html) {
+
+  const u = new URL(url);
+  const market = marketFromHost(u.hostname);
+  const dpMatch = /\/(?:dp|gp\/product)\/([A-Z0-9]{10})/i.exec(u.pathname);
+  const asinMatches = html.match(/\/dp\/([A-Z0-9]{10})/gi) || [];
+  const discoveredAsins = [...new Set(asinMatches.map((m) => m.slice(-10).toUpperCase()))]
+    .filter((a) => !ISBN10_PATTERN.test(a))
+    .slice(0, 80);
+
+  if (!dpMatch) {
+    if (u.searchParams.has('k')) {
+      return { market, discoveredAsins: [], discoveredNodes: [], nextPageUrl: '', batchItems: [], product: null };
+    }
+    const h1 = stripHtml((/<h1[^>]*>([\s\S]*?)<\/h1>/i.exec(html) || [])[1] || '').slice(0, 120);
+    // Real category comes from the page breadcrumb (or department H1), never from the search keyword.
+    const listBcBlock = (/id="wayfinding-breadcrumbs_feature_div"[\s\S]{0,3000}/i.exec(html) || [])[0] || '';
+    const listBcLinks = [...listBcBlock.matchAll(/<a[^>]*>([\s\S]*?)<\/a>/gi)]
+      .map((x) => stripHtml(x[1]).replace(/\s+/g, ' ').trim())
+      .filter((t) => isRealCategoryLabel(t));
+    const listCategoryPath = listBcLinks.join(' > ').slice(0, 220);
+    const listRootCategory = (listBcLinks[0] || '').slice(0, 80);
+    const isDeptPage = /\/(?:gp\/bestsellers|zgbs)\//i.test(u.pathname);
+    const listCategory = listBcLinks.length
+      ? listBcLinks[listBcLinks.length - 1].slice(0, 80)
+      : (isDeptPage && isRealCategoryLabel(h1) ? h1.slice(0, 80) : '');
+    const nodeParam = (u.searchParams.get('node') || '').trim()
+      || ((/(?:^|[?&])rh=n(?:%3A|:)(\d{5,14})\b/i.exec(u.search) || [])[1] || '')
+      || ((/\/(?:gp\/bestsellers|zgbs)\/[a-z0-9-]+\/(\d{5,14})\b/i.exec(u.pathname) || [])[1] || '');
+    const listBrowseNodeId = /^\d{5,14}$/.test(nodeParam) ? nodeParam : '';
+    if (isNonFbaSkip({ category: listCategory, url: u.pathname })) {
+      return { market, discoveredAsins: [], discoveredNodes: [], nextPageUrl: '', batchItems: [], product: null };
+    }
+
+    const batchItems = [];
+    const seen = new Set();
+    const cardRe = /data-asin="([A-Z0-9]{10})"([\s\S]{0,14000}?)(?=data-asin="[A-Z0-9]{10}"|$)/gi;
+    let m;
+    while ((m = cardRe.exec(html)) && batchItems.length < 50) {
+      const a = m[1].toUpperCase();
+      if (seen.has(a) || ISBN10_PATTERN.test(a)) continue;
+      const chunk = m[2];
+      const tM = /<h2[^>]*class="[^"]*a-text-normal[^"]*"[^>]*>[\s\S]{0,200}?<span[^>]*>([\s\S]*?)<\/span>/i.exec(chunk)
+        || /<span[^>]*class="[^"]*a-text-normal[^"]*"[^>]*>([\s\S]*?)<\/span>/i.exec(chunk)
+        || /<a[^>]*class="[^"]*a-link-normal[^"]*"[^>]*>[\s\S]{0,200}?<h2[^>]*>[\s\S]{0,150}?<span[^>]*>([\s\S]*?)<\/span>/i.exec(chunk)
+        || /<span[^>]*class="[^"]*p13n-sc-truncate[^"]*"[^>]*>([\s\S]*?)<\/span>/i.exec(chunk)
+        || /<div[^>]*class="[^"]*p13n-sc-truncate[^"]*"[^>]*>([\s\S]*?)<\/div>/i.exec(chunk)
+        || /<div[^>]*class="[^"]*line-clamp[^\"]*"[^>]*>([\s\S]*?)<\/div>/i.exec(chunk)
+        || /<span[^>]*class="[^"]*line-clamp[^"]*"[^>]*>([\s\S]*?)<\/span>/i.exec(chunk);
+      const title = stripHtml(tM?.[1] || '').slice(0, 160);
+      if (!title || title.length < 4 || isNonFbaSkip({ title })) continue;
+      if (isHalalBlocked({ title, category: listCategory })) continue;
+      seen.add(a);
+      const wholeM = /class="a-price-whole"[^>]*>([\d,]+)/i.exec(chunk);
+      const fracM = /class="a-price-fraction"[^>]*>(\d{2})/i.exec(chunk);
+      const explicitPriceM = /class="[^"]*p13n-sc-price[^"]*"[^>]*>\s*([^<]+)/i.exec(chunk);
+      const offscreenPriceM = /class="a-offscreen"[^>]*>\s*([^<]+)/i.exec(chunk);
+      let price = 0;
+      if (wholeM && fracM) {
+        // Amazon may expose malformed screen-reader text (e.g. "$7355") beside
+        // correct visible whole/fraction spans ($73.55); trust the structured pair.
+        price = parseNum(`${wholeM[1]}.${fracM[1]}`);
+      } else if (explicitPriceM) {
+        price = parseNum(explicitPriceM[1]);
+      } else if (offscreenPriceM && /[$£€¥₹]\s*[\d,]+\.\d{2}/.test(offscreenPriceM[1])) {
+        // Accept offscreen prices only when the currency and decimal separator
+        // make the minor units explicit. Integer-only text such as "$7355" is ambiguous.
+        price = parseNum(offscreenPriceM[1]);
+      }
+      const rM = /(\d(?:\.\d)?)\s*(?:out of|de|von)\s*5/i.exec(chunk);
+      const rating = rM ? Number.parseFloat(rM[1]) : 0;
+      const revCardM = /aria-label="([\d,]+)\s+(?:ratings?|reviews?)"/i.exec(chunk)
+        || /aria-label="[\d.]+\s+out of\s+5\s+stars?,\s*([\d,]+)\s+ratings?"/i.exec(chunk)
+        || /class="a-size-base s-underline-text"[^>]*>\s*\(?([\d,]+)\)?/i.exec(chunk)
+        || /a-icon-star[\s\S]{0,450}?<span[^>]*>\s*\(?([\d,]+)\)?\s*<\/span>/i.exec(chunk);
+      const reviewCount = revCardM ? (Number.parseInt(revCardM[1].replace(/,/g, ''), 10) || 0) : 0;
+      const isSponsored = /Sponsored|puis-sponsored-label/i.test(chunk.slice(0, 900));
+      const isPrime = /a-icon-prime|Prime\s*FREE|FREE\s+delivery/i.test(chunk);
+      const hasDeal = /Limited\s+time\s+deal|Lightning\s+Deal|Deal\s+of\s+the\s+Day/i.test(chunk);
+      const cpnM = /Save\s+(\d{1,2})%\s+(?:with\s+)?coupon/i.exec(chunk);
+      const couponPct = cpnM ? (Number.parseInt(cpnM[1], 10) || 0) : 0;
+      const boughtPastMonth = parseBoughtCount(chunk);
+      if (price > 0 && !isPriceInBounds(price)) continue;
+      batchItems.push({
+        asin: a, rank: batchItems.length + 1, title, price, rating, reviewCount,
+        ...(listCategory ? { category: listCategory } : {}),
+        ...(listCategoryPath ? { categoryPath: listCategoryPath, rootCategory: listRootCategory } : {}),
+        ...(listBrowseNodeId ? { browseNodeId: listBrowseNodeId } : {}),
+        isSponsored, isPrime, hasDeal, couponPct, boughtPastMonth,
+      });
+    }
+
+    const discoveredNodes = extractCategoryNodes(html, u.origin);
+    const curPage = Number(u.searchParams.get('page') || '1') || 1;
+    let nextPageUrl = '';
+    if (!dpMatch && curPage < 3 && batchItems.length >= 20) {
+      if (u.searchParams.has('rh') || u.searchParams.has('node')) {
+        const nextU = new URL(u.toString());
+        nextU.searchParams.set('page', String(curPage + 1));
+        nextPageUrl = nextU.toString();
+      }
+    } else if (!dpMatch && /\/(?:gp\/bestsellers|zgbs)\//i.test(u.pathname) && !u.searchParams.has('pg') && batchItems.length >= 25) {
+      nextPageUrl = `${u.origin}${u.pathname}?pg=2`;
+    }
+    return { market, discoveredAsins, discoveredNodes, nextPageUrl, batchItems, product: null };
+  }
+
+  const asin = dpMatch[1].toUpperCase();
+  const title = stripHtml((/<span[^>]*id="productTitle"[^>]*>([\s\S]*?)<\/span>/i.exec(html) || [])[1] || '').slice(0, 200);
+  const bylineFull = (/<(?:a|span|div)[^>]*id="bylineInfo"[^>]*>[\s\S]*?<\/(?:a|span|div)>/i.exec(html) || [])[0] || '';
+  const bylineInner = (/<(?:a|span|div)[^>]*id="bylineInfo"[^>]*>([\s\S]*?)<\/(?:a|span|div)>/i.exec(bylineFull) || [])[1] || '';
+  const bylineText = stripHtml(bylineInner);
+  const logoBrandM = /id="brandLogoBylineLink"[\s\S]{0,700}?<img[^>]*(?:alt|title)="([^"]+)"/i.exec(html)
+    || /<img[^>]*class="[^"]*premium-logoByLine-brand-logo[^"]*"[^>]*(?:alt|title)="([^"]+)"/i.exec(html);
+  const logoBrand = logoBrandM ? stripHtml(logoBrandM[1]).replace(/^Visit the\s+|\s+Store$/gi, '').trim() : '';
+  const isBrandRegistered = /^Visit the\s+.+\s+Store$/i.test(bylineText)
+    || /href="[^"]*\/stores\//i.test(bylineFull)
+    || /id="brandLogoBylineLink"/i.test(html)
+    || /id="aplusBrandStory_feature_div"[^>]*>[\s\S]{40,}?<div/i.test(html);
+  const rawBrand = bylineText || logoBrand || ''
+    || (/<tr[^>]*class="[^"]*\bpo-brand\b[^"]*"[^>]*>[\s\S]{0,200}?<\/td>\s*<td[^>]*>([\s\S]*?)<\/td>/i.exec(html) || [])[1]
+    || (/<th[^>]*>\s*Brand\s*<\/th>\s*<td[^>]*>([\s\S]*?)<\/td>/i.exec(html) || [])[1]
+    || '';
+  const brand = stripHtml(rawBrand)
+    .replace(/^Visit the\s+|\s+Store$|^Brand:\s*/gi, '')
+    .slice(0, 100);
+  const rawMfg = (/<th[^>]*>\s*Manufacturer\s*<\/th>\s*<td[^>]*>([\s\S]*?)<\/td>/i.exec(html) || [])[1]
+    || (/>\s*Manufacturer\s*(?::|&#8207;|\s)*<\/span>\s*<span[^>]*>([\s\S]*?)<\/span>/i.exec(html) || [])[1]
+    || '';
+  const manufacturer = stripHtml(rawMfg).slice(0, 100);
+  const rawOrigin = (/<th[^>]*>\s*(?:Country\s+of\s+Origin|Made\s+in)\s*<\/th>\s*<td[^>]*>([\s\S]*?)<\/td>/i.exec(html) || [])[1]
+    || (/>\s*(?:Country\s+of\s+Origin|Made\s+in)\s*(?::|&#8207;|\s)*<\/span>\s*<span[^>]*>([\s\S]*?)<\/span>/i.exec(html) || [])[1]
+    || '';
+  const countryOfOrigin = stripHtml(rawOrigin).slice(0, 60);
+  const bcBlock = (/<div[^>]*id="wayfinding-breadcrumbs_feature_div"[^>]*>([\s\S]{0,3000}?)<\/div>/i.exec(html) || [])[1] || '';
+  const bcLinks = [...bcBlock.matchAll(/<a[^>]*>([\s\S]*?)<\/a>/gi)].map((x) => stripHtml(x[1]).replace(/\s+/g, ' ').trim()).filter((t) => isRealCategoryLabel(t));
+  const bcNodeIds = [...bcBlock.replace(/&amp;/gi, '&').matchAll(/[?&]node=(\d{4,15})/gi)].map((x) => x[1]);
+  const browseNodeId = bcNodeIds.length ? bcNodeIds[bcNodeIds.length - 1] : '';
+  const rootBrowseNodeId = bcNodeIds.length ? bcNodeIds[0] : '';
+  const browseNodePath = bcNodeIds.length ? bcNodeIds.join(' > ').slice(0, 160) : '';
+  const bsrSectionIdx = html.search(/Best Sellers Rank/i);
+  const bsrSectionSlice = bsrSectionIdx >= 0 ? html.slice(bsrSectionIdx, bsrSectionIdx + 2500) : '';
+  const bsrNodeIds = [...bsrSectionSlice.matchAll(/\/gp\/bestsellers\/[^/"'?]+\/(\d{4,15})/gi)].map((x) => x[1]);
+  const subBrowseNodeId = bsrNodeIds.length > 0 ? bsrNodeIds[0] : '';
+  let category = bcLinks.length ? bcLinks[bcLinks.length - 1].slice(0, 80) : '';
+  const categoryPath = bcLinks.length ? bcLinks.join(' > ').slice(0, 220) : '';
+  const price = parseMainPrice(html);
+  const listPrice = parseListPrice(html);
+  const acrBlock = /id="averageCustomerReviews"[\s\S]{0,1800}/i.exec(html)?.[0] || '';
+  const popTitle = /id="acrPopover"[^>]*title="([^"]+)"/i.exec(html)?.[1] || '';
+  const rM = /(\d(?:\.\d)?)\s+(?:out of|de|von)\s+5/i.exec(popTitle)
+    || /(\d(?:\.\d)?)\s+(?:out of|de|von)\s+5/i.exec(acrBlock)
+    || /(\d(?:\.\d)?)\s+(?:out of|de|von)\s+5/i.exec(html);
+  const rating = rM ? Number.parseFloat(rM[1]) : 0;
+  const revM = /id="acrCustomerReviewText"[^>]*>\s*\(?\s*([\d,]+)/i.exec(html)
+    || /([\d,]+)\s+(?:global\s+)?ratings?/i.exec(html);
+  const reviewCount = revM ? Number.parseInt(revM[1].replace(/,/g, ''), 10) : 0;
+  const { bsr, bsrCategory, subBsr, subCategory } = parseSubBsr(html);
+  // Strict category sources: exact breadcrumb (with browseNodeId) or BSR rank labels only.
+  // NO <title> suffix fallback and never synthesize a category or categoryPath.
+  if (!category && subCategory && isRealCategoryLabel(subCategory)) category = subCategory.slice(0, 80);
+  if (!category && bsrCategory && isRealCategoryLabel(bsrCategory)) category = bsrCategory.slice(0, 80);
+  let rootCategory = bcLinks.length ? bcLinks[0].slice(0, 80) : '';
+  if (!rootCategory) {
+    if (bsrCategory && isRealCategoryLabel(bsrCategory)) rootCategory = bsrCategory.slice(0, 80);
+    else if (category) rootCategory = category.slice(0, 80);
+  }
+  // Render V2 strict basic-only mode: skip heavy detail regexes to save CPU, RAM, and bandwidth.
+  const buyBoxSeller = '';
+  const buyBoxSellerId = '';
+  const ratingBreakdown = null;
+  const badges = '';
+  const couponPct = 0;
+  const hasDeal = false;
+  const snsPct = 0;
+  const dimensions = '';
+  const modelNumber = '';
+  const upcEan = '';
+  const bulletCount = 0;
+  const imageCount = 0;
+  const hasVideo = false;
+  const childAsins = [];
+  const isAmazon1P = false;
+  const isFba = false;
+  const hasAplus = false;
+  const imageUrl = '';
+
+  let weightLbs = 0;
+  const wtM = /(?:Item Weight|Package Weight|Weight)[\s\S]{0,140}?>\s*([\d.,]+)\s*(pounds?|lbs?|ounces?|oz|kilograms?|kg|grams?|g)\b/i.exec(html);
+  if (wtM) {
+    const wVal = Number.parseFloat(wtM[1].replace(/,/g, '')) || 0;
+    const unit = wtM[2].toLowerCase();
+    if (/^(oz|ounce)/.test(unit)) weightLbs = +(wVal / 16).toFixed(2);
+    else if (/^(kg|kilogram)/.test(unit)) weightLbs = +(wVal * 2.20462).toFixed(2);
+    else if (/^(g|gram)/.test(unit)) weightLbs = +(wVal * 0.00220462).toFixed(2);
+    else weightLbs = +wVal.toFixed(2);
+  }
+  const sizeTier = weightLbs > 0 ? (weightLbs <= 1 ? 'Small Standard' : weightLbs <= 20 ? 'Large Standard' : 'Oversize') : '';
+  const offM = /(?:New|Other\s+sellers)\s*\((\d+)\)/i.exec(html);
+  const sellerCount = offM ? Math.min(499, Math.max(1, Number.parseInt(offM[1], 10))) : 1;
+  const dfaM = /(?:Date First Available|Publication date|Release date)[\s\S]{0,260}?([A-Za-z]+\s+\d{1,2},\s+\d{4}|\d{1,2}\s+[A-Za-z]+\s+\d{4})/i.exec(html)
+    || /"Date First Available"\s*:\s*"([^"]{6,32})"/i.exec(html)
+    || /dateFirstAvailable[\s\S]{0,120}?([A-Za-z]+\s+\d{1,2},\s+\d{4}|\d{1,2}\s+[A-Za-z]+\s+\d{4})/i.exec(html);
+  const listingAge = dfaM ? stripHtml(dfaM[1]).trim().slice(0, 48) : '';
+  const varCount = Math.max(1, (html.match(/data-defaultasin="[A-Z0-9]{10}"/gi) || []).length, childAsins.length);
+  const { stockStatus, stockQty } = parseAvailability(html);
+  const boughtPastMonth = parseBoughtCount(html);
+  const bulletTexts = [];
+  const descriptionText = '';
+  const isPrime = false;
+  const shippingInfo = '';
+  const priceRange = '';
+  const itemHighlights = [];
+  const finalDimensions = '';
+  const finalBrand = brand;
+  const basic = { asin, title, brand: finalBrand, offerPrice: price, listPrice, bsr, subBsr, boughtPastMonth, rating, reviewCount,
+    category, rootCategory, categoryPath, subCategory, browseNodeId, rootBrowseNodeId, browseNodePath, subBrowseNodeId, stockStatus };
+  const isFrequentlyReturned = /Frequently\s+returned\s+item/i.test(html);
+  const parentAsin = ((/"parentAsin"\s*:\s*"([A-Z0-9]{10})"/i.exec(html) || [])[1] || '').toUpperCase();
+  const partNumber = stripHtml(
+    (/<th[^>]*>\s*Part\s+Number\s*<\/th>\s*<td[^>]*>([\s\S]*?)<\/td>/i.exec(html) || [])[1]
+    || (/>\s*Part\s+Number\s*(?::|&#8207;|\s)*<\/span>\s*<span[^>]*>([\s\S]*?)<\/span>/i.exec(html) || [])[1]
+    || ''
+  ).slice(0, 60);
+  const shipsFrom = stripHtml(
+    (/id="fulfillerInfoFeature_feature_div"[\s\S]{0,400}?class="[^"]*offer-display-feature-text-message[^"]*"[^>]*>([\s\S]*?)<\/span>/i.exec(html) || [])[1]
+    || (isAmazon1P ? 'Amazon.com' : '')
+  ).slice(0, 80);
+  const ppuM = /id="corePriceDisplay_desktop_feature_div"[\s\S]{0,2000}?\(\s*(\$[\d,.]+\s*\/\s*[A-Za-z0-9 ]{1,20})\s*\)/i.exec(html);
+  const pricePerUnit = ppuM ? stripHtml(ppuM[1]).slice(0, 32) : '';
+  const unitHl = itemHighlights.find((x) => /^(?:Unit Count|Number of Items):\s*/i.test(x));
+  const unitCount = stripHtml(
+    (/<th[^>]*>\s*Unit\s+Count\s*<\/th>\s*<td[^>]*>([\s\S]*?)<\/td>/i.exec(html) || [])[1]
+    || (unitHl ? unitHl.split(':').slice(1).join(':').trim() : '')
+  ).slice(0, 40);
+
+  const discoveredNodes = extractCategoryNodes(html, u.origin);
+  return {
+    market,
+    discoveredAsins: discoveredAsins.filter((a) => a !== asin),
+    discoveredNodes,
+    nextPageUrl: '',
+    batchItems: [],
+    product: title ? {
+      ...basic,
+      asin, parentAsin, title, brand: finalBrand, manufacturer, countryOfOrigin, isBrandRegistered,
+      category, rootCategory, categoryPath, description: descriptionText, browseNodeId, rootBrowseNodeId, browseNodePath, subBrowseNodeId, price, pricePerUnit, unitCount, listPrice, bsr, subBsr, subCategory,
+      buyBoxSeller, buyBoxSellerId, shipsFrom, rating, reviewCount, ratingBreakdown,
+      sellerCount, isAmazon1P, isFba, isPrime, shippingInfo, hasAplus, imageUrl, weightLbs, dimensions: finalDimensions, sizeTier,
+      listingAge, variationCount: varCount, childAsins, priceRange, badges, isFrequentlyReturned, couponPct, hasDeal, snsPct,
+      bulletCount, bulletTexts, imageCount, hasVideo, itemHighlights, modelNumber, partNumber, upcEan,
+      stockStatus, stockQty, boughtPastMonth,
+    } : null,
+  };
+}
+
+const PENDING_MAX_BYTES = 2_000_000;
+const PENDING_DESTINATION = 'r2_edge_only';
+function pendingWorkerId(obj) {
+  const p = obj?.payload && typeof obj.payload === 'object' ? obj.payload : obj;
+  return String(p?.workerId || p?.row?.workerId || obj?.workerId || '').trim();
+}
+function enqueuePending(payload, status = 0) {
+  try {
+    if (fs.existsSync(PENDING_PATH) && fs.statSync(PENDING_PATH).size > PENDING_MAX_BYTES) return;
+    const now = new Date().toISOString();
+    const record = {
+      destination: PENDING_DESTINATION,
+      attempts: 1,
+      firstAt: now,
+      lastAt: now,
+      lastStatus: Number(status) || 0,
+      payload,
+    };
+    fs.appendFileSync(PENDING_PATH, `${JSON.stringify(record)}\n`, 'utf8');
+  } catch { /* ignore */ }
+}
+
+async function fetchWithTimeout(url, options = {}, ms = 8000) {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), ms);
+  try {
+    return await fetch(url, { ...options, signal: ctrl.signal });
+  } finally {
+    clearTimeout(t);
+  }
+}
+
+function buildEdgeAuthHeaders(bodyStr = '', workerId = '') {
+  const wid = String(workerId || '').trim().slice(0, 80);
+  const secret = String(process.env.WORKER_SECRET || '').trim();
+  const headers = {};
+  if (wid) headers['X-Worker-Id'] = wid;
+  if (secret && wid) {
+    const ts = String(Date.now());
+    const sig = crypto.createHmac('sha256', secret).update(`${ts}.${bodyStr}`).digest('hex');
+    headers['X-Timestamp'] = ts;
+    headers['X-Signature'] = sig;
+  }
+  return headers;
+}
+
+// Compatibility exports stay inert: Render v2 never touches the shared PC queue.
+async function completeEdgeQueueJob(claim, status = 'ok') {
+  return false;
+}
+
+async function claimEdgeQueueJobs(state, now) {
+  return 0;
+}
+
+async function postToEndpoint(bodyStr, workerId = '') {
+  // Hard R2-only policy: Render v2 sends to the Edge worker and nowhere else.
+  // There is NO Vercel/Supabase fallback. Edge failures stay in the pending spool.
+  const edgeHeaders = {
+    'Content-Type': 'application/json',
+    'Content-Encoding': 'gzip',
+    ...buildEdgeAuthHeaders(bodyStr, workerId),
+  };
+  const edgeBody = zlib.gzipSync(bodyStr);
+  return fetchWithTimeout(EDGE_INGEST_URL, {
+    method: 'POST',
+    headers: edgeHeaders,
+    body: edgeBody,
+  }, 15_000);
+}
+async function flushPending(maxItems = 5) {
+  try {
+    if (!fs.existsSync(PENDING_PATH)) return 0;
+    const lines = fs.readFileSync(PENDING_PATH, 'utf8').split('\n').filter(Boolean);
+    if (lines.length === 0) return 0;
+    const batch = lines.slice(0, maxItems);
+    const rest = lines.slice(maxItems);
+    let sent = 0;
+    const failed = [];
+    for (const line of batch) {
+      let obj = null;
+      try { obj = JSON.parse(line); } catch { obj = null; }
+      // Legacy spool lines are bare payloads; wrapped lines carry destination + retry metadata.
+      const isWrapped = obj && obj.payload && typeof obj.payload === 'object' && Object.prototype.hasOwnProperty.call(obj, 'destination');
+      const payloadObj = isWrapped ? obj.payload : obj;
+      const payloadLine = isWrapped ? JSON.stringify(payloadObj) : line;
+      let status = 0;
+      try {
+        const r = await postToEndpoint(payloadLine, pendingWorkerId(obj));
+        if (r.ok) { sent += 1; continue; }
+        status = r.status;
+      } catch { /* network failure: keep for retry */ }
+      const now = new Date().toISOString();
+      const next = {
+        destination: PENDING_DESTINATION,
+        attempts: (Number(obj?.attempts) || 0) + 1,
+        firstAt: obj?.firstAt || obj?.lastAt || now,
+        lastAt: now,
+        lastStatus: Number(status) || 0,
+        payload: payloadObj,
+      };
+      failed.push(JSON.stringify(next));
+    }
+    const remaining = [...failed, ...rest];
+    if (remaining.length > 0) fs.writeFileSync(PENDING_PATH, `${remaining.join('\n')}\n`, 'utf8');
+    else fs.unlinkSync(PENDING_PATH);
+    return sent;
+  } catch {
+    return 0;
+  }
+}
+
+async function postTelemetry(payload, bufferOnFail = true) {
+  let safePayload = payload;
+  try {
+    if (process.env.DRY_RUN === '1') {
+      logLine(`DRY_RUN skip POST kind=${payload?.kind || '?'} asin=${payload?.asin || '-'} market=${payload?.marketplace || '-'}`);
+      return { dryRun: true };
+    }
+    // Render basic lane: keep only basic fields from payload + batch items
+    const stripped = { ...payload };
+    // For catalog_batch: strip non-basic from each item
+    if (Array.isArray(stripped.items)) {
+      stripped.items = stripped.items.map((it) => pickBasic({ ...it, marketplace: stripped.marketplace || it.marketplace }));
+    } else if (stripped.kind === 'product') {
+      // Render basic lane: keep only basic fields plus routing metadata
+      const keepMeta = new Set(['kind', 'sourceChannel', 'workerId', 'workerVersion', 'workerRole', 'marketplace']);
+      for (const k of Object.keys(stripped)) {
+        if (!keepMeta.has(k) && !BASIC_FIELDS.includes(k)) delete stripped[k];
+      }
+    }
+    safePayload = stripped;
+    // All Render v2 payload kinds are Edge/R2-only. No Vercel/Supabase route exists for this worker.
+    const r = await postToEndpoint(JSON.stringify(stripped), stripped?.workerId || '');
+    if (r.ok) return await r.json().catch(() => ({}));
+    if (bufferOnFail && (r.status >= 429 || r.status >= 500)) enqueuePending(stripped, r.status);
+    return null;
+  } catch {
+    if (bufferOnFail) enqueuePending(safePayload, 0);
+    return null;
+  }
+}
+
+async function sendHeartbeat(state, cfg) {
+  try {
+    await postTelemetry({
+      kind: 'heartbeat',
+      sourceChannel: SOURCE_CHANNEL,
+      workerId: state.workerId,
+      workerVersion: WORKER_VERSION,
+      marketplace: ASSIGNED_MARKET,
+      status: state.paused ? 'paused' : 'running',
+      runId: state.runId,
+      collected: Number(state.collectedCount) || 0,
+      captchas: Number(state.captchaCount) || 0,
+      lastError: String(state.lastError || '').slice(0, 160),
+    }, false);
+  } catch { /* heartbeat failures never stop collection */ }
+}
+
+function rehostSeeds(seeds, market) {
+  const host = hostForMarket(market);
+  return seeds.map((u) => {
+    try { const x = new URL(u); x.hostname = host; return x.toString(); } catch { return u; }
+  });
+}
+
+function applyMarketPin(state, pin) {
+  if (!pin) return;
+  ASSIGNED_MARKET = pin;
+  const host = hostForMarket(pin);
+  const keepOrRehost = (arr) =>
+    arr
+      .map((k) => String(k || ''))
+      .filter((s) => {
+        if (!s) return false;
+        const i = s.indexOf(':');
+        if (i <= 0) return true;
+        return s.slice(0, i).toUpperCase() === pin.toUpperCase();
+      });
+  try {
+    if (Array.isArray(state?.queue)) {
+      state.queue = keepOrRehost(state.queue);
+    }
+    if (Array.isArray(state?.basicQueue)) {
+      const before = state.basicQueue.length;
+      state.basicQueue = keepOrRehost(state.basicQueue);
+      const dropped = before - state.basicQueue.length;
+      if (dropped > 0) logLine(`PIN_PURGE basicQueue dropped=${dropped} kept=${state.basicQueue.length} marketPin=${pin}`);
+    }
+    if (Array.isArray(state?.discoveryQueue)) {
+      state.discoveryQueue = state.discoveryQueue.map((u) => {
+        try {
+          const x = new URL(u);
+          x.hostname = host;
+          return x.toString();
+        } catch { return u; }
+      });
+    }
+  } catch { /* ignore */ }
+}
+
+const EDGE_CONTROLS_URL = `${EDGE_INGEST_URL.replace(/\/worker-ingest\/?$/, '')}/controls/render-v2/`;
+
+// Admin controls poll: Edge R2 control file (render-v2/controls/<workerId>.json).
+// Render v2 is R2/Edge-only: no Vercel/Supabase fallback for controls.
+async function refreshAdminControls(state, cfg) {
+  try {
+    const wid = encodeURIComponent(String(state.workerId || '').trim());
+    if (!wid) return;
+    const headers = buildEdgeAuthHeaders('', state.workerId);
+    const sr = await fetchWithTimeout(`${EDGE_CONTROLS_URL}${wid}.json`, { headers }, 8000);
+    if (!sr.ok) return;
+    const sj = await sr.json().catch(() => null);
+    const c = sj?.controls || sj;
+    if (!c || typeof c !== 'object') return;
+    if (c.pauseUntil !== undefined) state.adminPauseUntil = Number(c.pauseUntil) || 0;
+    const ac = state.adminControls || {};
+    if (c.disabled !== undefined) ac.disabled = c.disabled === true;
+    if (c.marketPin !== undefined) ac.marketPin = c.marketPin ? String(c.marketPin).toUpperCase() : null;
+    if (c.batchSize !== undefined) ac.batchSize = Number(c.batchSize) > 0 ? Number(c.batchSize) : null;
+    if (c.throttleMs !== undefined) ac.throttleMs = Number(c.throttleMs) > 0 ? Number(c.throttleMs) : null;
+    if (c.zipPool !== undefined) {
+      const list = (Array.isArray(c.zipPool) ? c.zipPool : String(c.zipPool || '').split(/[\s,;]+/))
+        .map((z) => String(z || '').trim())
+        .filter((z) => /^\d{5}$/.test(z));
+      const nextPool = list.length ? [...new Set(list)].slice(0, 20) : null;
+      const prevKey = Array.isArray(ac.zipPool) ? ac.zipPool.join(',') : '';
+      const nextKey = nextPool ? nextPool.join(',') : '';
+      ac.zipPool = nextPool;
+      if (prevKey !== nextKey && state.deliveryZipSet) {
+        for (const h of Object.keys(state.deliveryZipSet)) delete state.deliveryZipSet[h];
+        if (state.deliveryZip) for (const h of Object.keys(state.deliveryZip)) delete state.deliveryZip[h];
+      }
+    }
+    ac.updatedAt = c.updatedAt || null;
+    state.adminControls = ac;
+    if (cfg) {
+      cfg.batchSize = ac.batchSize ? Math.max(10, Math.min(100, ac.batchSize)) : BATCH_SIZE;
+      const jitter = Number(cfg.waitJitterMs) || 0;
+      if (ac.throttleMs) cfg.waitBaseMs = Math.max(2_500, Math.min(60_000, ac.throttleMs));
+      else if (cfg.envWaitBaseMs) cfg.waitBaseMs = cfg.envWaitBaseMs;
+      cfg.waitJitterMs = ac.throttleMs ? Math.min(jitter, 4_000) : (cfg.envWaitJitterMs !== undefined ? cfg.envWaitJitterMs : jitter);
+    }
+    const desiredMarket = ac.marketPin || (cfg && cfg.baseMarket) || '';
+    if (desiredMarket) applyMarketPin(state, desiredMarket);
+    if (ac.disabled === true) {
+      logLine('ADMIN_DISABLED hard stop requested via Edge control file; exiting');
+      try { fs.unlinkSync(LOCK_PATH); } catch { /* ignore */ }
+      await sleep(500);
+      process.exit(0);
+    }
+  } catch { /* ignore */ }
+}
+
+// Render basic lane: keep only basic fields; marketplace-agnostic fields are per-market
+function pickBasic(item) {
+  const out = {};
+  for (const k of BASIC_FIELDS) {
+    if (item[k] !== undefined && item[k] !== null && item[k] !== '') out[k] = item[k];
+  }
+  // Search cards carry `price`; edge catalog requires offerPrice (or price) to accept a row
+  if (out.offerPrice === undefined && Number(item.price) > 0) out.offerPrice = Number(item.price);
+  return out;
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function resolveEffectiveRole(cfg, state) {
+  if (cfg.role && cfg.role !== 'auto') return cfg.role;
+  if (state.assignedRole && ['discovery', 'enrichment', 'hybrid', 'specialist'].includes(state.assignedRole)) {
+    if (state.assignedRole === 'specialist' && (!cfg.enableHighRisk || Number(state.specialistCooldownUntil || 0) > Date.now())) {
+      return 'enrichment';
+    }
+    return state.assignedRole;
+  }
+  // Safe default before server auto-role assignment: Enrichment-Heavy Hybrid (25% search / 75% /dp/)
+  return 'hybrid';
+}
+
+function shouldFetchDiscovery(role, tickCount, queueLen) {
+  if (queueLen === 0) return true;
+  // Real breadcrumb/browse-node data only lands on /dp/ product pages, so keep the
+  // detail side of the mix heavy enough that the /dp/ queue actually drains.
+  if (role === 'enrichment') return tickCount % 20 === 0; // 5% discovery, 95% /dp/
+  if (role === 'discovery') return tickCount % 4 === 0;   // 25% discovery, 75% /dp/
+  // 'hybrid' (Enrichment-Heavy default): 10% discovery, 90% /dp/
+  return tickCount % 10 === 0;
+}
+
+
+async function maybeSelfUpdate(state) {
+  // On Render (or in collect-only mode) never self-update: Render manages restarts/redeploys.
+  if (process.env.RENDER || process.env.COLLECT_ONLY === '1') return;
+  const now = Date.now();
+  if (now - Number(state.lastUpdateCheckAt || 0) < 15 * 60 * 1000) return;
+  state.lastUpdateCheckAt = now;
+  saveState(state);
+  try {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), 8000);
+    const res = await fetch(`${UPDATE_URL}?current=${WORKER_VERSION}`, { signal: ctrl.signal });
+    clearTimeout(t);
+    if (!res.ok) return;
+    const meta = await res.json().catch(() => null);
+    if (!meta || !meta.version || meta.version === WORKER_VERSION || !meta.url) return;
+    const dl = await fetch(meta.url);
+    if (!dl.ok) return;
+    const code = await dl.text();
+    if (!code || code.length < 5000) return;
+    if (meta.sha256) {
+      const hash = crypto.createHash('sha256').update(code, 'utf8').digest('hex');
+      if (hash.toLowerCase() !== String(meta.sha256).toLowerCase()) return;
+    }
+    const newPath = path.join(__dirname, 'worker.mjs.new');
+    fs.writeFileSync(newPath, code, 'utf8');
+    execFileSync(process.execPath, ['--check', newPath], { stdio: 'ignore' });
+    fs.renameSync(newPath, path.join(__dirname, 'worker.mjs'));
+    logLine(`AUTO_UPDATE applied ${WORKER_VERSION} -> ${meta.version}, respawning worker`);
+    try { fs.unlinkSync(LOCK_PATH); } catch { /* ignore */ }
+    try {
+      const child = spawn(process.execPath, [path.join(__dirname, 'worker.mjs')], {
+        cwd: __dirname,
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      child.unref();
+    } catch { /* fallback to watchdog */ }
+    process.exit(0);
+  } catch { /* ignore silently */ }
+}
+
+let liveState = null;
+let liveCfg = null;
+
+function startHealthServer() {
+  const port = Number(process.env.PORT || 0);
+  if (!port) return;
+  const server = http.createServer((req, res) => {
+    const pathname = String(req.url || '/').split('?')[0];
+    if (pathname === '/' || pathname === '/health') {
+      const s = liveState || {};
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: true,
+        mode: liveCfg?.collectOnly === false ? 'full' : 'collect-only',
+        workerId: s.workerId || '',
+        role: liveCfg?.role || '',
+        market: ASSIGNED_MARKET,
+        tickCount: Number(s.tickCount || 0),
+        queue: Array.isArray(s.queue) ? s.queue.length : 0,
+        visited: Object.keys(s.visited || {}).length,
+        collectedCount: Number(s.collectedCount || 0),
+        pauseWorker: Boolean(liveCfg?.pauseWorker),
+        paused: Boolean(s.paused) || Number(s.adminPauseUntil || 0) > Date.now() || s.adminControls?.disabled === true,
+        adminPauseUntil: Number(s.adminPauseUntil || 0),
+        adminDisabled: s.adminControls?.disabled === true,
+        adminMarketPin: s.adminControls?.marketPin || null,
+        batchSize: Number(liveCfg?.batchSize || BATCH_SIZE),
+        throttleMs: Number(liveCfg?.waitBaseMs || 0),
+        heartbeatTick: Number(s.heartbeatTick || 0),
+        captchas: Number(s.captchaCount || 0),
+        runId: s.runId || '',
+        lastError: s.lastError || '',
+        lastBlockAt: Number(s.lastBlockAt || 0),
+        backoffUntil: Number(s.backoffUntil || 0),
+        dryRun: Boolean(liveCfg?.dryRun),
+        uptimeSec: Math.round(process.uptime()),
+      }));
+      return;
+    }
+    res.writeHead(404, { 'content-type': 'text/plain' });
+    res.end('not found');
+  });
+  server.on('error', (err) => logLine(`HEALTH server error: ${err?.message || err}`));
+  server.listen(port, '0.0.0.0', () => logLine(`HEALTH server listening on :${port}`));
+}
+
+async function main() {
+  const cfg = loadConfig();
+  try {
+    if (fs.existsSync(LOCK_PATH)) {
+      const oldPid = Number(fs.readFileSync(LOCK_PATH, 'utf8').trim());
+      if (oldPid && oldPid !== process.pid) {
+        try { process.kill(oldPid, 0); return; } catch { /* old process dead */ }
+      }
+    }
+    fs.writeFileSync(LOCK_PATH, String(process.pid), 'utf8');
+  } catch { /* ignore */ }
+  const state = loadState(cfg);
+  liveState = state;
+  liveCfg = cfg;
+  startHealthServer();
+  logLine(`BOOT mode=${cfg.collectOnly ? 'COLLECT_ONLY' : 'FULL'} workerId=${state.workerId} role=${cfg.role} market=${ASSIGNED_MARKET} pollEvery=${cfg.pollEveryTicks} dryRun=${cfg.dryRun}`);
+  // Load dashboard controls immediately on boot so disabled/pause/market pin apply before the first request.
+  await refreshAdminControls(state, cfg);
+  while (true) {
+    const now = Date.now();
+
+    // Admin controls: env PAUSE_WORKER=1, PAUSE_WORKER_UNTIL (epoch ms), dashboard pause deadline, or disabled flag
+    const adminDisabled = state.adminControls?.disabled === true;
+    const pausedNow = Boolean(cfg.pauseWorker)
+      || adminDisabled
+      || (Number(cfg.pauseUntil) || 0) > now
+      || (Number(state.adminPauseUntil) || 0) > now;
+    if (pausedNow) {
+      if (!state.paused || state.pausedReason !== (adminDisabled ? 'disabled' : 'paused')) {
+        state.paused = true;
+        state.pausedReason = adminDisabled ? 'disabled' : 'paused';
+        saveState(state);
+        logLine(`PAUSED by admin env=${cfg.pauseWorker ? 'PAUSE_WORKER' : adminDisabled ? 'DISABLED' : 'deadline'} until=${Math.max(Number(cfg.pauseUntil) || 0, Number(state.adminPauseUntil) || 0)}`);
+        await sendHeartbeat(state, cfg);
+      }
+      state.heartbeatTick = Number(state.heartbeatTick || 0) + 1;
+      if (state.heartbeatTick % 5 === 0) await sendHeartbeat(state, cfg);
+      await sleep(60_000);
+      await refreshAdminControls(state, cfg);
+      continue;
+    }
+    if (state.paused) {
+      state.paused = false;
+      state.pausedReason = '';
+      saveState(state);
+      logLine('RESUMED by admin');
+      await sendHeartbeat(state, cfg);
+    }
+    // Refresh Edge control file (pause deadline, disabled, market pin, batch size, throttle) every tick.
+    await refreshAdminControls(state, cfg);
+
+    if (Number(state.backoffUntil || 0) > now) {
+      await sleep(Math.min(60_000, state.backoffUntil - now));
+      continue;
+    }
+
+    if (now - Number(state.lastHeartbeatAt || 0) >= 300_000) {
+      state.lastHeartbeatAt = now;
+      await sendHeartbeat(state, cfg);
+    }
+
+    state.tickCount = Number(state.tickCount || 0) + 1;
+
+    // Every 80 requests, take a natural 2-minute human break
+    if (state.tickCount % 80 === 0) {
+      saveState(state);
+      await sleep(120_000);
+    }
+
+    const todayIso = new Date().toISOString().slice(0, 10);
+    if (state.dailyStatsDay !== todayIso) {
+      state.dailyStatsDay = todayIso;
+      state.dailyStockProbes = 0;
+      state.dailyOffersAjax = 0;
+      state.dailyReviews = 0;
+    }
+
+    const effectiveRole = resolveEffectiveRole(cfg, state);
+
+    // Periodic 7-day state cleanup so state.json stays small across months
+    if (!process.env.RENDER && !process.env.WORKER_DISABLE_SELF_UPDATE && state.tickCount % 30 === 2) await maybeSelfUpdate(state);
+    if (state.tickCount % 100 === 0) {
+      const cutoff = now - 7 * 24 * 3600 * 1000;
+      for (const k of Object.keys(state.visited || {})) { if (state.visited[k] < cutoff) delete state.visited[k]; }
+      for (const k of Object.keys(state.deadAsins || {})) { if (state.deadAsins[k] < cutoff) delete state.deadAsins[k]; }
+      for (const k of Object.keys(state.seenNodes || {})) { if (state.seenNodes[k] < cutoff) delete state.seenNodes[k]; }
+      for (const k of Object.keys(state.detailVisited || {})) { if (state.detailVisited[k] < cutoff) delete state.detailVisited[k]; }
+      for (const k of Object.keys(state.detailAttempted || {})) { if (state.detailAttempted[k] < cutoff) delete state.detailAttempted[k]; }
+      for (const k of Object.keys(state.visitedUrls || {})) { if (state.visitedUrls[k] < cutoff) delete state.visitedUrls[k]; }
+    }
+
+    let targetUrl = '';
+    let isBasicDetail = false;
+    const pendingAsins = state.queue.length + state.basicQueue.length;
+    const doDiscovery = !cfg.collectOnly && shouldFetchDiscovery(effectiveRole, state.tickCount, pendingAsins);
+    if (doDiscovery) {
+      if (!state.discoveryQueue.length) state.discoveryQueue = shardSeeds(rehostSeeds(CATEGORY_SEEDS, ASSIGNED_MARKET), state.workerId, state.workerSlot, state.onlineCount);
+      targetUrl = state.discoveryQueue.shift();
+    } else {
+      if (!state.queue.length && !state.basicQueue.length) {
+        // Collect-only: no local ASINs are available; wait for the next control cycle.
+        saveState(state);
+        await sleep(5_000);
+        continue;
+      }
+      isBasicDetail = state.basicQueue.length > 0;
+      const raw = String((isBasicDetail ? state.basicQueue : state.queue).shift() || '');
+      const [mPart, aPart] = raw.includes(':') ? raw.split(':') : ['US', raw];
+      if (!/^[A-Z]{2}$/.test(mPart) || !/^[A-Z0-9]{10}$/.test(aPart)) continue;
+      if (isBasicDetail && !shouldCollectBasicDetail(aPart, state, now, mPart)) continue;
+      if (!isMarketPinned(mPart, state)) {
+        const cj = state.claimedJobs?.[`${mPart}:${aPart}`];
+        if (cj) { await completeEdgeQueueJob(cj, 'skip'); delete state.claimedJobs[`${mPart}:${aPart}`]; }
+        logLine(`PIN skip ${raw} (marketPin=${state.adminControls?.marketPin})`);
+        continue;
+      }
+      targetUrl = `https://${hostForMarket(mPart)}/dp/${aPart}`;
+    }
+
+    const activeClaim = (() => {
+      const { pathname } = new URL(targetUrl);
+      const m = /\/(?:dp|gp\/product)\/([A-Z0-9]{10})/i.exec(pathname);
+      if (!m) return null;
+      const a = m[1].toUpperCase();
+      const mk = marketFromHost(new URL(targetUrl).hostname);
+      return state.claimedJobs?.[`${mk}:${a}`] || null;
+    })();
+    const claimKey = activeClaim ? `${activeClaim.market}:${activeClaim.asin}` : '';
+    let claimStatus = activeClaim ? 'error' : '';
+
+    // Warm up host cookies once if empty before hitting /dp/ pages
+    const targetHost = new URL(targetUrl).hostname;
+    if (!cookieHeader(state, targetHost)) {
+      const warm = await fetchAmazon(`https://${targetHost}/gp/bestsellers`, state);
+      if (!warm.blocked && warm.html) await ensureUsZipSession(state, targetHost, warm.html);
+      await sleep(2500 + Math.floor(Math.random() * 2000));
+    } else if (/\bamazon\.com$/i.test(targetHost) && !state.deliveryZipSet?.[targetHost]) {
+      await ensureUsZipSession(state, targetHost);
+    }
+
+    const { blocked, status, html } = await fetchAmazon(targetUrl, state);
+    if (blocked) {
+      state.blockStreak = Number(state.blockStreak || 0) + 1;
+      state.lastBlockAt = Date.now();
+      if (state.cookies?.[targetHost]) delete state.cookies[targetHost];
+      if (state.deliveryZipSet?.[targetHost]) delete state.deliveryZipSet[targetHost];
+      if (state.deliveryZip?.[targetHost]) delete state.deliveryZip[targetHost];
+      const waitMs = state.blockStreak === 1
+        ? 5 * 60_000 + Math.floor(Math.random() * 30_000)
+        : state.blockStreak === 2
+          ? 20 * 60_000 + Math.floor(Math.random() * 60_000)
+          : state.blockStreak === 3
+            ? 60 * 60_000 + Math.floor(Math.random() * 120_000)
+            : Math.min(6 * 60 * 60_000, 2 * 60 * 60_000 * (state.blockStreak - 2));
+      state.lastError = `block:${status}:streak=${state.blockStreak}:wait=${Math.round(waitMs / 60_000)}m`;
+      state.backoffUntil = Date.now() + waitMs;
+      if (activeClaim) claimStatus = 'captcha';
+      logLine(`BLOCK (${status}) on ${targetUrl} | streak=${state.blockStreak} | wait=${Math.round(waitMs / 1000)}s`);
+      saveState(state);
+      continue;
+    }
+
+    if (html) {
+      state.blockStreak = 0;
+      state.netErrStreak = 0;
+      const parsed = parsePage(targetUrl, html);
+      if (isBasicDetail && parsed.product) {
+        parsed.product = applyDetailCategoryFallback(parsed.product, state, parsed.market);
+      }
+      // Smart Priority /dp/ Queue: items with boughtPastMonth > 0 or reviewCount >= 50 go FIRST
+      const priorityKeys = parsed.batchItems
+        .filter((it) => it.asin && (it.boughtPastMonth > 0 || it.reviewCount >= 50))
+        .map((it) => `${parsed.market}:${it.asin}`)
+        .filter((k) => {
+          const a = k.split(':')[1];
+          return isFreshAsin(a, state, now) && !state.queue.includes(k);
+        });
+      const freshAsins = parsed.discoveredAsins
+        .map((a) => `${parsed.market}:${a}`)
+        .filter((k) => {
+          const a = k.split(':')[1];
+          return isFreshAsin(a, state, now) && !state.queue.includes(k) && !priorityKeys.includes(k);
+        });
+      state.queue = [...priorityKeys, ...state.queue, ...freshAsins].slice(0, 2500);
+      await flushPending(3);
+      state.seenNodes = state.seenNodes || {};
+      for (const node of (parsed.discoveredNodes || [])) {
+        if (!node?.nodeId || !node?.url) continue;
+        if (isNonFbaSkip({ url: node.url, category: node.name || '' })) continue;
+        if (!isMyShard(node.nodeId, state)) continue;
+        if (state.seenNodes[node.nodeId] && now - state.seenNodes[node.nodeId] < 7 * 24 * 3600 * 1000) continue;
+        state.seenNodes[node.nodeId] = now;
+        if (!state.discoveryQueue.includes(node.url)) {
+          const isChildBestseller = /\/gp\/bestsellers\/[^/]+\/\d{5,14}\b/i.test(node.url);
+          state.discoveryQueue.splice(isChildBestseller ? 0 : Math.min(3, state.discoveryQueue.length), 0, node.url);
+        }
+      }
+      if (state.discoveryQueue.length > 900) state.discoveryQueue = state.discoveryQueue.slice(0, 900);
+
+      let batchFresh = 0;
+      if (parsed.batchItems.length > 0 && isMarketPinned(parsed.market, state)) {
+        const freshBatchItems = parsed.batchItems.filter((it) => isCatalogItemEligible(it) && isFreshAsin(it.asin, state, now) && isPriceInBounds(it.price) && !shouldSkipDeltaPost(it, state, now, parsed.market));
+        const detailCandidates = parsed.batchItems.filter((it) => !hasCatalogCategory(it) || isPriceInBounds(it.price));
+        const batchAsinKeys = new Set(detailCandidates.map((it) => `${parsed.market}:${it.asin}`));
+        state.queue = state.queue.filter((key) => !batchAsinKeys.has(String(key)));
+        state.basicQueue = enqueueDetailAsins(state.basicQueue, detailCandidates, parsed.market, state, now, 2500);
+        const freshBatchKeys = new Set(freshBatchItems.map((it) => `${parsed.market}:${it.asin}`));
+        let anyOk = false;
+        for (let ci = 0; ci < freshBatchItems.length; ci += Number(cfg.batchSize || 50)) {
+          const chunk = freshBatchItems.slice(ci, ci + Number(cfg.batchSize || 50));
+          const bRes = await postTelemetry({ kind: 'catalog_batch', sourceChannel: SOURCE_CHANNEL, workerId: state.workerId, workerVersion: WORKER_VERSION, marketplace: parsed.market, items: chunk });
+          if (bRes) {
+            anyOk = true;
+            batchFresh += Number(bRes.freshCount ?? chunk.length) || 0;
+            for (const it of chunk) { state.visited[it.asin] = now; recordLastPosted(it, state, now, parsed.market); }
+          }
+        }
+        if (anyOk) state.collectedCount += batchFresh;
+        else batchFresh = freshBatchItems.length;
+        logLine(`BATCH ${parsed.market} items=${freshBatchItems.length} fresh=${freshBatchItems.length === 0 ? 0 : (anyOk ? batchFresh : 'err')} total=${state.collectedCount}`);
+      }
+      // Yield-based pagination: only queue page 2/3 when current page yields >= 5 fresh items
+      if (parsed.nextPageUrl && batchFresh >= 5 && !state.discoveryQueue.includes(parsed.nextPageUrl)) {
+        state.discoveryQueue.splice(Math.min(1, state.discoveryQueue.length), 0, parsed.nextPageUrl);
+      }
+      if (parsed.product && hasCatalogCategory(parsed.product) && !isNonFbaSkip({ asin: parsed.product.asin, category: parsed.product.category, title: parsed.product.title })
+        && isMarketPinned(parsed.market, state)
+        && shouldCollectBasicDetail(parsed.product.asin, state, now, parsed.market)
+        && isPriceInBounds(parsed.product.price)
+        && !shouldSkipDeltaPost(parsed.product, state, now, parsed.market)
+        && !isHalalBlocked({
+          title: parsed.product.title,
+          bullets: parsed.product.bulletTexts,
+          description: parsed.product.description,
+          category: parsed.product.category,
+          categoryPath: parsed.product.categoryPath,
+        })) {
+        // Optional High-Risk Child Variation Crawl (OFF by default)
+        if (cfg.enableHighRisk && cfg.enableChildCrawl && Array.isArray(parsed.product.childAsins)) {
+          for (const ca of parsed.product.childAsins.slice(0, 3)) {
+            const key = `${parsed.market}:${ca}`;
+            if (!state.visited[ca] && !state.queue.includes(key)) state.queue.push(key);
+          }
+        }
+        const pRes = await postTelemetry({
+          kind: 'product',
+          sourceChannel: SOURCE_CHANNEL,
+          workerId: state.workerId,
+          workerVersion: WORKER_VERSION,
+          workerRole: effectiveRole,
+          marketplace: parsed.market,
+          asin: parsed.product.asin,
+          parentAsin: parsed.product.parentAsin,
+          title: parsed.product.title,
+          brand: parsed.product.brand,
+          manufacturer: parsed.product.manufacturer,
+          countryOfOrigin: parsed.product.countryOfOrigin,
+          isBrandRegistered: parsed.product.isBrandRegistered,
+          category: parsed.product.category,
+          rootCategory: parsed.product.rootCategory,
+          categoryPath: parsed.product.categoryPath,
+          browseNodeId: parsed.product.browseNodeId,
+          rootBrowseNodeId: parsed.product.rootBrowseNodeId,
+          browseNodePath: parsed.product.browseNodePath,
+          subBrowseNodeId: parsed.product.subBrowseNodeId,
+          offerPrice: parsed.product.price,
+          pricePerUnit: parsed.product.pricePerUnit,
+          unitCount: parsed.product.unitCount,
+          listPrice: parsed.product.listPrice,
+          bsr: parsed.product.bsr,
+          subBsr: parsed.product.subBsr,
+          subCategory: parsed.product.subCategory,
+          buyBoxSeller: parsed.product.buyBoxSeller,
+          buyBoxSellerId: parsed.product.buyBoxSellerId,
+          shipsFrom: parsed.product.shipsFrom,
+          rating: parsed.product.rating,
+          reviewCount: parsed.product.reviewCount,
+          ratingBreakdown: parsed.product.ratingBreakdown,
+          sellerCount: parsed.product.sellerCount,
+          isAmazon1P: parsed.product.isAmazon1P,
+          isFba: parsed.product.isFba,
+          isPrime: parsed.product.isPrime,
+          shippingInfo: parsed.product.shippingInfo,
+          hasAplus: parsed.product.hasAplus,
+          imageUrl: parsed.product.imageUrl,
+          weightLbs: parsed.product.weightLbs,
+          dimensions: parsed.product.dimensions,
+          sizeTier: parsed.product.sizeTier,
+          listingAge: parsed.product.listingAge,
+          variationCount: parsed.product.variationCount,
+          childAsins: parsed.product.childAsins,
+          priceRange: parsed.product.priceRange,
+          badges: parsed.product.badges,
+          badgesText: (parsed.product.badges || []).join(', '),
+          isFrequentlyReturned: parsed.product.isFrequentlyReturned,
+          couponPct: parsed.product.couponPct,
+          hasDeal: parsed.product.hasDeal,
+          snsPct: parsed.product.snsPct,
+          bulletCount: parsed.product.bulletCount,
+          bulletTexts: parsed.product.bulletTexts,
+          imageCount: parsed.product.imageCount,
+          hasVideo: parsed.product.hasVideo,
+          itemHighlights: parsed.product.itemHighlights,
+          modelNumber: parsed.product.modelNumber,
+          partNumber: parsed.product.partNumber,
+          upcEan: parsed.product.upcEan,
+          stockStatus: parsed.product.stockStatus,
+          stockQty: parsed.product.stockQty,
+          boughtPastMonth: parsed.product.boughtPastMonth,
+        });
+        if (pRes) {
+          state.collectedCount += 1;
+          state.visited[parsed.product.asin] = now;
+          recordLastPosted(parsed.product, state, now, parsed.market);
+          if (hasRequiredBasicDetails(parsed.product)) {
+            const detailKey = detailStateKey(parsed.product.asin, parsed.market);
+            state.detailVisited[detailKey] = now;
+            delete state.detailAttempted[detailKey];
+          } else {
+            state.detailAttempted[detailStateKey(parsed.product.asin, parsed.market)] = now;
+          }
+          if (activeClaim) claimStatus = 'ok';
+        } else {
+          state.detailAttempted[detailStateKey(parsed.product.asin, parsed.market)] = now;
+        }
+        logLine(`PRODUCT[${effectiveRole}] ${parsed.market}:${parsed.product.asin} ok=${!!pRes} price=${parsed.product.price || 0} bsr=${parsed.product.bsr || 0} sub=${parsed.product.subBsr || 0} node=${parsed.product.browseNodeId || '-'} cat="${parsed.product.category || '-'}" rating=${parsed.product.rating || 0} rev=${parsed.product.reviewCount || 0} bought=${parsed.product.boughtPastMonth ?? 'null'} stock=${parsed.product.stockStatus || '-'}`);
+      } else if (parsed.product) {
+        // Filtered items are marked to prevent repeated attempts; missing basics remain retryable.
+        if (!hasCatalogCategory(parsed.product)) {
+          state.detailAttempted[detailStateKey(parsed.product.asin, parsed.market)] = now;
+        }
+        if (isNonFbaSkip({ asin: parsed.product.asin, category: parsed.product.category, title: parsed.product.title })
+          || !isPriceInBounds(parsed.product.price)
+          || isHalalBlocked({ title: parsed.product.title, category: parsed.product.category, categoryPath: parsed.product.categoryPath })) {
+          state.deadAsins = state.deadAsins || {};
+          state.deadAsins[detailStateKey(parsed.product.asin, parsed.market)] = now;
+        }
+        if (isNonFbaSkip({ asin: parsed.product.asin, category: parsed.product.category, title: parsed.product.title })
+          || !isPriceInBounds(parsed.product.price)
+          || isHalalBlocked({ title: parsed.product.title, category: parsed.product.category, categoryPath: parsed.product.categoryPath })) {
+          state.detailAttempted[detailStateKey(parsed.product.asin, parsed.market)] = now;
+        }
+        if (activeClaim) claimStatus = 'ok';
+      } else if (isBasicDetail) {
+        state.detailAttempted[detailStateKey(aPart, mPart)] = now;
+      } else if (activeClaim) {
+        // Page fetched fine but skipped (halal / non-FBA / price / not fresh): do not retry on the queue.
+        claimStatus = 'ok';
+      }
+    } else {
+      if (isBasicDetail && status !== 404 && status >= 400 && !['TypeError', 'AbortError', 'err'].includes(status)) {
+        state.detailAttempted[detailStateKey(aPart, mPart)] = now;
+      }
+      if (status === 404) {
+        const deadM = /\/dp\/([A-Z0-9]{10})/i.exec(targetUrl);
+        if (deadM) {
+          const da = deadM[1].toUpperCase();
+          state.visited[da] = now;
+          if (!state.deadAsins) state.deadAsins = {};
+          state.deadAsins[detailStateKey(da, marketFromHost(new URL(targetUrl).hostname))] = now;
+          state.detailAttempted[detailStateKey(da, marketFromHost(new URL(targetUrl).hostname))] = now;
+          const deadKeys = Object.keys(state.deadAsins);
+          if (deadKeys.length > 5000) delete state.deadAsins[deadKeys[0]];
+        }
+        if (activeClaim) claimStatus = 'ok'; // dead ASIN: drop from queue
+      }
+      if (status === 'TypeError' || status === 'AbortError' || status === 'err') {
+        state.netErrStreak = Number(state.netErrStreak || 0) + 1;
+        if (state.netErrStreak >= 3) {
+          logLine(`NET_CIRCUIT_OPEN streak=${state.netErrStreak} pause=120s`);
+          saveState(state);
+          await sleep(120_000);
+          continue;
+        }
+      }
+      logLine(`EMPTY (${status}) on ${targetUrl}`);
+    }
+
+    if (activeClaim) {
+      const finalStatus = claimStatus || 'error';
+      await completeEdgeQueueJob(activeClaim, finalStatus);
+      if (state.claimedJobs?.[claimKey]) delete state.claimedJobs[claimKey];
+    }
+
+    saveState(state);
+    // Adaptive Auto-Throttle: 40-52s if a block occurred in the last 10 mins, else env-configurable (default 14-18s)
+    const recentBlock = (Date.now() - Number(state.lastBlockAt || 0)) < 10 * 60 * 1000;
+    const baseWait = recentBlock ? 40_000 : (Number(cfg.waitBaseMs) || 14_000);
+    const jitter = recentBlock ? 12_000 : (Number(cfg.waitJitterMs) || 4_000);
+    await sleep(baseWait + Math.floor(Math.random() * jitter));
+  }
+}
+
+const __workerEntry = process.argv[1] ? path.resolve(process.argv[1]) : '';
+if (__workerEntry && __workerEntry.toLowerCase() === fileURLToPath(import.meta.url).toLowerCase()) {
+  void main().catch((err) => {
+    logLine(`FATAL: ${err?.message || err}`);
+    process.exit(1);
+  });
+}
+
+export {
+  isHalalBlocked,
+  isPriceInBounds,
+  isMarketPinned,
+  isFreshAsin,
+  isFreshDetailAsin,
+  detailStateKey,
+  shouldCollectBasicDetail,
+  hasRequiredBasicDetails,
+  hasCatalogCategory,
+  isCatalogItemEligible,
+  applyDetailCategoryFallback,
+  enqueueDetailAsins,
+  shouldSkipDeltaPost,
+  recordLastPosted,
+  parsePage,
+  extractCategoryNodes,
+  pickBasic,
+  CATEGORY_SEEDS,
+  claimEdgeQueueJobs,
+  completeEdgeQueueJob,
+};
+
