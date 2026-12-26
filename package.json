@@ -1,0 +1,13 @@
+{
+  "name": "render-collector-v2",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Asinlyst Render Basic Collector v2 — basic-only ASIN/price/BSR/stock/rating fields, no queue claim, render_basic channel.",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node worker.mjs"
+  }
+}
