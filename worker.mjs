@@ -858,7 +858,7 @@ function isNonFbaSkip({ asin = '', category = '', title = '', url = '' } = {}) {
 const HALAL_STRICT = String(process.env.HALAL_STRICT ?? '1') !== '0';
 const MIN_PRICE_CENTS = Math.max(0, Number(process.env.MIN_PRICE_CENTS ?? 100) || 0);
 const MAX_PRICE_CENTS = Math.max(1, Number(process.env.MAX_PRICE_CENTS ?? 1_000_000) || 1_000_000);
-const FRESH_TTL_MS = 7 * 24 * 3600 * 1000;
+const FRESH_TTL_MS = 24 * 3600 * 1000;
 
 const HALAL_CORE_RE = new RegExp([
   '\\b(?:wine(?!\\s*(?:red|colou?r|tone))|beer(?:s)?|whisk(?:e)?y|vodka|rum|tequila|champagne|brandy|liquor|bourbon|scotch|alcoholic|cocktail shaker|beer mug|champagne flute|beer glass(?:es)?)\\b',
@@ -1566,7 +1566,7 @@ async function refreshAdminControls(state, cfg) {
     if (cfg) {
       cfg.batchSize = ac.batchSize ? Math.max(10, Math.min(100, ac.batchSize)) : BATCH_SIZE;
       const jitter = Number(cfg.waitJitterMs) || 0;
-      if (ac.throttleMs) cfg.waitBaseMs = Math.max(2_500, Math.min(60_000, ac.throttleMs));
+      if (ac.throttleMs) cfg.waitBaseMs = Math.max(1_000, Math.min(60_000, ac.throttleMs));
       else if (cfg.envWaitBaseMs) cfg.waitBaseMs = cfg.envWaitBaseMs;
       cfg.waitJitterMs = ac.throttleMs ? Math.min(jitter, 4_000) : (cfg.envWaitJitterMs !== undefined ? cfg.envWaitJitterMs : jitter);
     }
@@ -1895,7 +1895,7 @@ async function main() {
         if (!node?.nodeId || !node?.url) continue;
         if (isNonFbaSkip({ url: node.url, category: node.name || '' })) continue;
         if (!isMyShard(node.nodeId, state)) continue;
-        if (state.seenNodes[node.nodeId] && now - state.seenNodes[node.nodeId] < 7 * 24 * 3600 * 1000) continue;
+        if (state.seenNodes[node.nodeId] && now - state.seenNodes[node.nodeId] < 24 * 3600 * 1000) continue;
         state.seenNodes[node.nodeId] = now;
         if (!state.discoveryQueue.includes(node.url)) {
           const isChildBestseller = /\/gp\/bestsellers\/[^/]+\/\d{5,14}\b/i.test(node.url);
@@ -1926,8 +1926,8 @@ async function main() {
         else batchFresh = freshBatchItems.length;
         logLine(`BATCH ${parsed.market} items=${freshBatchItems.length} fresh=${freshBatchItems.length === 0 ? 0 : (anyOk ? batchFresh : 'err')} total=${state.collectedCount}`);
       }
-      // Yield-based pagination: only queue page 2/3 when current page yields >= 5 fresh items
-      if (parsed.nextPageUrl && batchFresh >= 5 && !state.discoveryQueue.includes(parsed.nextPageUrl)) {
+      // Yield-based pagination: queue page 2/3 whenever current page yields >= 1 fresh item
+      if (parsed.nextPageUrl && batchFresh >= 1 && !state.discoveryQueue.includes(parsed.nextPageUrl)) {
         state.discoveryQueue.splice(Math.min(1, state.discoveryQueue.length), 0, parsed.nextPageUrl);
       }
       if (parsed.product && hasCatalogCategory(parsed.product) && !isNonFbaSkip({ asin: parsed.product.asin, category: parsed.product.category, title: parsed.product.title })
