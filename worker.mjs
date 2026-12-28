@@ -994,7 +994,7 @@ function hasCatalogCategory(item) {
 }
 
 function isCatalogItemEligible(item) {
-  return Boolean(item?.asin && hasCatalogCategory(item));
+  return Boolean(item?.asin);
 }
 
 function applyDetailCategoryFallback(product, state, market = 'US') {
@@ -1460,10 +1460,17 @@ async function postTelemetry(payload, bufferOnFail = true) {
     safePayload = stripped;
     // All Render v2 payload kinds are Edge/R2-only. No Vercel/Supabase route exists for this worker.
     const r = await postToEndpoint(JSON.stringify(stripped), stripped?.workerId || '');
-    if (r.ok) return await r.json().catch(() => ({}));
+    if (r.ok) {
+      globalThis.__lastTelemetryErr = '';
+      return await r.json().catch(() => ({}));
+    }
+    globalThis.__lastTelemetryErr = `http_${r.status}`;
+    logLine(`TELEMETRY_ERR kind=${stripped?.kind || '?'} status=${r.status}`);
     if (bufferOnFail && (r.status >= 429 || r.status >= 500)) enqueuePending(stripped, r.status);
     return null;
-  } catch {
+  } catch (err) {
+    globalThis.__lastTelemetryErr = String(err?.message || err || 'err').slice(0, 120);
+    logLine(`TELEMETRY_ERR kind=${safePayload?.kind || '?'} err=${globalThis.__lastTelemetryErr}`);
     if (bufferOnFail) enqueuePending(safePayload, 0);
     return null;
   }
@@ -1691,6 +1698,7 @@ function startHealthServer() {
         captchas: Number(s.captchaCount || 0),
         runId: s.runId || '',
         lastError: s.lastError || '',
+        lastTelemetryErr: String(globalThis.__lastTelemetryErr || ''),
         lastBlockAt: Number(s.lastBlockAt || 0),
         backoffUntil: Number(s.backoffUntil || 0),
         dryRun: Boolean(liveCfg?.dryRun),
