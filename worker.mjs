@@ -20,7 +20,7 @@ const CONFIG_PATH = path.join(DATA_DIR, 'worker.config.json');
 const API_BASE = 'https://api.catalogsync.xyz';
 const EDGE_INGEST_URL = 'https://api.catalogsync.xyz/worker-ingest';
 const EDGE_API_BASE = String(process.env.EDGE_API_BASE_URL || 'https://api.catalogsync.xyz').trim().replace(/\/+$/, '');
-const WORKER_VERSION = '4.5.0-render-v2-list-first';
+const WORKER_VERSION = '4.5.1-render-v2-all-lists';
 const SOURCE_CHANNEL = 'render_v2';
 const UPDATE_URL = `${API_BASE}/api/telemetry/worker-version`;
 
@@ -804,12 +804,15 @@ function parseListPrice(html) {
   const val = Number.parseFloat(m[1].replace(/,/g, ''));
   return Number.isFinite(val) && val > 0 && val < 20000 ? +val.toFixed(2) : 0;
 }
+// The menu of a list page names its parents and its brothers and sisters before its own children. With twelve links the
+// children were often never reached, so their products were never found.
+const LINKS_PER_PAGE = 100;
 function extractCategoryNodes(html, origin) {
   const seen = new Set();
   const nodes = [];
   const bsRe = /\/(?:gp\/bestsellers|zgbs)\/([a-z0-9-]+)\/(\d{5,14})\b/gi;
   let m;
-  while ((m = bsRe.exec(html)) && nodes.length < 12) {
+  while ((m = bsRe.exec(html)) && nodes.length < LINKS_PER_PAGE) {
     const dept = m[1].toLowerCase();
     const id = m[2];
     if (/^(books|digital-text|kindle|audible|movies-tv|music|gift-cards|magazines|mobile-apps)$/.test(dept)) continue;
@@ -824,7 +827,7 @@ function extractCategoryNodes(html, origin) {
   const linkRe = /href="([^"]+)"/gi;
   for (const src of [bcBlock, refBlock]) {
     let link;
-    while ((link = linkRe.exec(src)) && nodes.length < 12) {
+    while ((link = linkRe.exec(src)) && nodes.length < LINKS_PER_PAGE) {
       const normalizedLink = link[1].replace(/&amp;/gi, '&');
       nodeRe.lastIndex = 0;
       m = nodeRe.exec(normalizedLink);
@@ -846,6 +849,7 @@ const NON_FBA_PATH = /\/(?:books|kindle-store|digital-text|audible|ebooks?|gift-
 
 // Placeholder / keyword-derived labels that must never be stored as a real category.
 const PLACEHOLDER_CATEGORY_RE = /^(?:search\s*:.*|best\s*sellers?|amazon\s*best\s*sellers?|results?|departments?|see\s+all|any\s+department)$/i;
+const LIST_HEADING_RE = /^(?:amazon\s+)?(?:hot\s+)?(?:best\s*sellers|new\s+releases|most\s+wished\s+for|movers\s*(?:&|and)\s*shakers)(?:\s*(?:in|:)\s*(?:best\s+)?|\s*$)/i;
 function isRealCategoryLabel(raw) {
   const s = stripHtml(raw).replace(/\s+/g, ' ').trim();
   if (s.length < 2 || s.length > 120) return false;
@@ -1091,7 +1095,8 @@ function parsePage(url, html) {
     if (u.searchParams.has('k')) {
       return { market, discoveredAsins: [], discoveredNodes: [], nextPageUrl: '', batchItems: [], product: null };
     }
-    const h1 = stripHtml((/<h1[^>]*>([\s\S]*?)<\/h1>/i.exec(html) || [])[1] || '').slice(0, 120);
+    // "Best Sellers in Closet Rods" is the list, "Closet Rods" is the category.
+    const h1 = stripHtml((/<h1[^>]*>([\s\S]*?)<\/h1>/i.exec(html) || [])[1] || '').slice(0, 120).replace(LIST_HEADING_RE, '');
     // Real category comes from the page breadcrumb (or department H1), never from the search keyword.
     const listBcBlock = (/id="wayfinding-breadcrumbs_feature_div"[\s\S]{0,3000}/i.exec(html) || [])[0] || '';
     const listBcLinks = [...listBcBlock.matchAll(/<a[^>]*>([\s\S]*?)<\/a>/gi)]
@@ -1099,13 +1104,13 @@ function parsePage(url, html) {
       .filter((t) => isRealCategoryLabel(t));
     const listCategoryPath = listBcLinks.join(' > ').slice(0, 220);
     const listRootCategory = (listBcLinks[0] || '').slice(0, 80);
-    const isDeptPage = /\/(?:gp\/bestsellers|zgbs)\//i.test(u.pathname);
+    const isDeptPage = /\/(?:gp\/(?:bestsellers|new-releases)|zgbs)\//i.test(u.pathname);
     const listCategory = listBcLinks.length
       ? listBcLinks[listBcLinks.length - 1].slice(0, 80)
       : (isDeptPage && isRealCategoryLabel(h1) ? h1.slice(0, 80) : '');
     const nodeParam = (u.searchParams.get('node') || '').trim()
       || ((/(?:^|[?&])rh=n(?:%3A|:)(\d{5,14})\b/i.exec(u.search) || [])[1] || '')
-      || ((/\/(?:gp\/bestsellers|zgbs)\/[a-z0-9-]+\/(\d{5,14})\b/i.exec(u.pathname) || [])[1] || '');
+      || ((/\/(?:gp\/(?:bestsellers|new-releases)|zgbs)\/[a-z0-9-]+\/(\d{5,14})\b/i.exec(u.pathname) || [])[1] || '');
     const listBrowseNodeId = /^\d{5,14}$/.test(nodeParam) ? nodeParam : '';
     if (isNonFbaSkip({ category: listCategory, url: u.pathname })) {
       return { market, discoveredAsins: [], discoveredNodes: [], nextPageUrl: '', batchItems: [], product: null };
@@ -1178,7 +1183,7 @@ function parsePage(url, html) {
         nextU.searchParams.set('page', String(curPage + 1));
         nextPageUrl = nextU.toString();
       }
-    } else if (!dpMatch && /\/(?:gp\/bestsellers|zgbs)\//i.test(u.pathname) && !u.searchParams.has('pg') && batchItems.length >= 25) {
+    } else if (!dpMatch && isDeptPage && !u.searchParams.has('pg') && batchItems.length >= 25) {
       nextPageUrl = `${u.origin}${u.pathname}?pg=2`;
     }
     return { market, discoveredAsins, discoveredNodes, nextPageUrl, batchItems, product: null };
@@ -1407,7 +1412,7 @@ async function claimEdgeQueueJobs(state, now) {
 const BOARD_URL = `${EDGE_API_BASE}/render-v2/board`;
 const BOARD_RETRY_MS = 10 * 60_000;
 const BOARD_IDLE_MS = 5 * 60_000;
-const BOARD_NEW_PAGES_MAX = 120;
+const BOARD_NEW_PAGES_MAX = 300; // ten list pages can name as many categories
 const BOARD_ASINS_MAX = 400; // the Edge reads no more than this in one question
 
 function boardOf(state) {
@@ -1545,6 +1550,14 @@ async function listFlush(state, { force = false, now = Date.now() } = {}) {
   return wait.pages.length;
 }
 
+/** 'bestsellers/3744461', 'new-releases/kitchen/289742', 's/n:12899361 p2': enough to see in the log which lists are worth their visit. */
+function listName(url) {
+  const u = new URL(url);
+  const n = (/n:(\d+)/.exec(u.searchParams.get('rh') || '') || [])[1];
+  const p = u.searchParams.get('pg') || u.searchParams.get('page');
+  return `${u.pathname.replace(/^\/(?:gp\/)?/, '').replace(/\/ref=.*$/, '').slice(0, 60)}${n ? `/n:${n}` : ''}${p ? ` p${p}` : ''}`;
+}
+
 /** Puts what one page showed into the outbox and the queues. */
 function fileListPage(state, targetUrl, parsed, now, isList) {
   // Smart Priority /dp/ Queue: items with boughtPastMonth > 0 or reviewCount >= 50 go FIRST
@@ -1567,12 +1580,14 @@ function fileListPage(state, targetUrl, parsed, now, isList) {
     if (!node?.nodeId || !node?.url) continue;
     if (isNonFbaSkip({ url: node.url, category: node.name || '' })) continue;
     if (state.seenNodes[node.nodeId] && now - state.seenNodes[node.nodeId] < 24 * 3600 * 1000) continue;
-    state.seenNodes[node.nodeId] = now;
     if (boardHolds(state)) {
       const b = boardOf(state);
-      if (b.newPages.length < 1000 && !b.newPages.includes(node.url)) b.newPages.push(node.url);
+      if (b.newPages.length >= 2000) continue; // no room now: it is found again on the next page that names it
+      state.seenNodes[node.nodeId] = now;
+      if (!b.newPages.includes(node.url)) b.newPages.push(node.url);
       continue;
     }
+    state.seenNodes[node.nodeId] = now;
     if (!state.discoveryQueue.includes(node.url)) {
       const isChildBestseller = /\/gp\/bestsellers\/[^/]+\/\d{5,14}\b/i.test(node.url);
       state.discoveryQueue.splice(isChildBestseller ? 0 : Math.min(3, state.discoveryQueue.length), 0, node.url);
@@ -1588,7 +1603,7 @@ function fileListPage(state, targetUrl, parsed, now, isList) {
     state.queue = state.queue.filter((key) => !batchAsinKeys.has(String(key)));
     state.basicQueue = enqueueDetailAsins(state.basicQueue, detailCandidates, parsed.market, state, now, 2500);
     batchFresh = outboxAdd(state, parsed.market, freshBatchItems, now);
-    logLine(`BATCH ${parsed.market} items=${freshBatchItems.length} new=${batchFresh} waiting=${state.outbox.rows.length}`);
+    logLine(`BATCH ${parsed.market} ${listName(targetUrl)} shown=${parsed.batchItems.length} items=${freshBatchItems.length} new=${batchFresh} waiting=${state.outbox.rows.length}`);
   }
   if (isList) boardBookPage(state, targetUrl, batchFresh);
   // Yield-based pagination: queue page 2/3 whenever current page yields >= 1 fresh item
@@ -1789,6 +1804,20 @@ async function outboxFlushNow(state, { force = false, now = Date.now(), post = p
   return { sent, uploads };
 }
 
+/**
+ * A blocked line often gets a normal looking page with no product on it. One such page is nothing, four in a row are a
+ * block: reading on only makes the pause longer that follows. Right after a block, two are enough.
+ */
+const EMPTY_PAGES_MAX = 4;
+function isSilentBlock(state, { blocked, html }, isList) {
+  if (blocked || !html) return false;
+  const shows = isList ? /data-asin="[A-Z0-9]{10}"|\/dp\/[A-Z0-9]{10}/i.test(html) : /id="productTitle"/i.test(html);
+  state.emptyStreak = shows ? 0 : Number(state.emptyStreak || 0) + 1;
+  if (state.emptyStreak < (state.blockStreak ? 2 : EMPTY_PAGES_MAX)) return false;
+  state.emptyStreak = 0;
+  return true;
+}
+
 async function sendHeartbeat(state, cfg) {
   try {
     await postTelemetry({
@@ -1798,6 +1827,7 @@ async function sendHeartbeat(state, cfg) {
       workerVersion: WORKER_VERSION,
       marketplace: ASSIGNED_MARKET,
       status: state.paused ? 'paused' : 'running',
+      ...(Number(state.backoffUntil || 0) > Date.now() ? { restUntil: new Date(state.backoffUntil).toISOString() } : {}),
       runId: state.runId,
       collected: Number(state.collectedCount) || 0,
       captchas: Number(state.captchaCount) || 0,
@@ -2152,6 +2182,7 @@ async function main() {
 
     let targetUrl = '';
     let isBasicDetail = false;
+    let detailPage = ''; // the product this turn opens
     const pendingAsins = state.queue.length + state.basicQueue.length;
     let doDiscovery = !cfg.collectOnly && shouldFetchDiscovery(effectiveRole, state.tickCount, pendingAsins, cfg.listShare);
     if (doDiscovery) {
@@ -2190,6 +2221,7 @@ async function main() {
         continue;
       }
       targetUrl = `https://${hostForMarket(mPart)}/dp/${aPart}`;
+      detailPage = detailStateKey(aPart, mPart);
     }
 
     const activeClaim = (() => {
@@ -2213,7 +2245,8 @@ async function main() {
       await ensureUsZipSession(state, targetHost);
     }
 
-    const { blocked, status, html } = await fetchAmazon(targetUrl, state);
+    const got = await fetchAmazon(targetUrl, state);
+    const { blocked, status, html } = isSilentBlock(state, got, doDiscovery) ? { blocked: true, status: 'no_product', html: '' } : got;
     if (blocked) {
       state.blockStreak = Number(state.blockStreak || 0) + 1;
       state.lastBlockAt = Date.now();
@@ -2234,11 +2267,12 @@ async function main() {
       logLine(`BLOCK (${status}) on ${targetUrl} | streak=${state.blockStreak} | wait=${Math.round(waitMs / 1000)}s`);
       await outboxFlush(state, { force: true });
       saveState(state);
+      await sendHeartbeat(state, cfg); // tells the admin how long it rests
       continue;
     }
 
     if (html) {
-      state.blockStreak = 0;
+      if (!state.emptyStreak) state.blockStreak = 0; // only a page with products says the line is free again
       state.netErrStreak = 0;
       const parsed = parsePage(targetUrl, html);
       if (isBasicDetail && parsed.product) {
@@ -2294,7 +2328,7 @@ async function main() {
         }
         if (activeClaim) claimStatus = 'ok';
       } else if (isBasicDetail) {
-        state.detailAttempted[detailStateKey(aPart, mPart)] = now;
+        state.detailAttempted[detailPage] = now;
       } else if (activeClaim) {
         // Page fetched fine but skipped (halal / non-FBA / price / not fresh): do not retry on the queue.
         claimStatus = 'ok';
@@ -2302,7 +2336,7 @@ async function main() {
     } else {
       if (doDiscovery && typeof status === 'number') boardBookPage(state, targetUrl, 0);
       if (isBasicDetail && status !== 404 && status >= 400 && !['TypeError', 'AbortError', 'err'].includes(status)) {
-        state.detailAttempted[detailStateKey(aPart, mPart)] = now;
+        state.detailAttempted[detailPage] = now;
       }
       if (status === 404) {
         const deadM = /\/dp\/([A-Z0-9]{10})/i.exec(targetUrl);
@@ -2379,6 +2413,7 @@ export {
   UPLOAD_MAX_ITEMS,
   UPLOAD_MAX_AGE_MS,
   shouldFetchDiscovery,
+  isSilentBlock,
   listArrived,
   listDue,
   listFlush,
