@@ -20,7 +20,7 @@ const CONFIG_PATH = path.join(DATA_DIR, 'worker.config.json');
 const API_BASE = 'https://api.catalogsync.xyz';
 const EDGE_INGEST_URL = 'https://api.catalogsync.xyz/worker-ingest';
 const EDGE_API_BASE = String(process.env.EDGE_API_BASE_URL || 'https://api.catalogsync.xyz').trim().replace(/\/+$/, '');
-const WORKER_VERSION = '4.4.0-render-v2-shared-list';
+const WORKER_VERSION = '4.5.0-render-v2-list-first';
 const SOURCE_CHANNEL = 'render_v2';
 const UPDATE_URL = `${API_BASE}/api/telemetry/worker-version`;
 
@@ -81,7 +81,13 @@ const DEFAULT_CONFIG = {
   waitJitterMs: 4_000,
   batchSize: 50,
   throttleMs: 0,
+  listShare: 90, // of 100 pages, how many are list pages (one brings about 14 new ASINs, a product page brings one)
 };
+
+function cleanShare(value, fallback) {
+  const n = Math.round(Number(value));
+  return Number.isFinite(n) && n >= 10 && n <= 100 ? n : fallback;
+}
 
 function loadConfig() {
   let cfg = { ...DEFAULT_CONFIG };
@@ -111,6 +117,8 @@ function loadConfig() {
   cfg.pauseWorker = env.PAUSE_WORKER === '1';
   cfg.pauseUntil = Number(env.PAUSE_WORKER_UNTIL || 0) || 0;
   if (env.THROTTLE_MS) cfg.throttleMs = Math.max(0, Number(env.THROTTLE_MS) || 0);
+  if (env.LIST_SHARE) cfg.listShare = cleanShare(env.LIST_SHARE, cfg.listShare);
+  cfg.envListShare = cfg.listShare;
   cfg.envWaitBaseMs = cfg.waitBaseMs;
   cfg.envWaitJitterMs = cfg.waitJitterMs;
   return cfg;
@@ -1400,6 +1408,7 @@ const BOARD_URL = `${EDGE_API_BASE}/render-v2/board`;
 const BOARD_RETRY_MS = 10 * 60_000;
 const BOARD_IDLE_MS = 5 * 60_000;
 const BOARD_NEW_PAGES_MAX = 120;
+const BOARD_ASINS_MAX = 400; // the Edge reads no more than this in one question
 
 function boardOf(state) {
   if (!state.board || typeof state.board !== 'object') state.board = {};
@@ -1462,6 +1471,7 @@ async function boardNextPages(state) {
 async function boardRelease(state) {
   const b = boardOf(state);
   if (!boardHolds(state)) return;
+  await listFlush(state, { force: true });
   await boardCall(state, { release: true, results: b.results });
   b.packId = 0;
   b.pages = [];
@@ -1487,6 +1497,104 @@ async function boardTakeAsins(state, market, asins, now) {
 function boardBookPage(state, url, freshCount) {
   const b = boardOf(state);
   if (b.pages.includes(url) && !b.results.some((x) => x.u === url)) b.results.push({ u: url, f: freshCount });
+}
+
+// ---------- List pages wait for each other ----------
+// Asking the shared list after every page costs one request and up to 50 row writes a page. Up to ten pages wait here
+// (two minutes at most) and are asked about together. They live in memory only: after a crash nobody has booked them,
+// so the shared list hands the same pages out again.
+const LIST_WAIT_PAGES = envInt('LIST_WAIT_PAGES', 10, 1, 20);
+const LIST_WAIT_ASINS = 350;
+const LIST_WAIT_MS = 120_000;
+const listWaits = new WeakMap();
+
+const asinsOnPage = (parsed) => [...parsed.batchItems.map((it) => it.asin), ...parsed.discoveredAsins].filter(Boolean);
+
+async function listArrived(state, url, parsed, now = Date.now()) {
+  if (!boardHolds(state) || !boardUsable(state) || boardOf(state).market !== parsed.market) {
+    fileListPage(state, url, parsed, now, true);
+    return;
+  }
+  const wait = listWaits.get(state) || { at: now, asins: 0, pages: [] };
+  wait.pages.push({ url, parsed });
+  wait.asins += asinsOnPage(parsed).length;
+  listWaits.set(state, wait);
+  await listFlush(state, { now });
+}
+
+function listDue(state, now = Date.now()) {
+  const wait = listWaits.get(state);
+  return Boolean(wait) && (wait.pages.length >= LIST_WAIT_PAGES || wait.asins >= LIST_WAIT_ASINS || now - wait.at >= LIST_WAIT_MS);
+}
+
+/** Asks about every waiting page at once, then files them in the order they were read. */
+async function listFlush(state, { force = false, now = Date.now() } = {}) {
+  const wait = listWaits.get(state);
+  if (!wait || (!force && !listDue(state, now))) return 0;
+  listWaits.delete(state);
+  const byMarket = new Map();
+  for (const { parsed } of wait.pages) {
+    if (!byMarket.has(parsed.market)) byMarket.set(parsed.market, new Set());
+    for (const a of asinsOnPage(parsed)) if (isFreshAsin(a, state, now)) byMarket.get(parsed.market).add(a);
+  }
+  for (const [market, asins] of byMarket) {
+    const list = [...asins];
+    for (let i = 0; i < list.length; i += BOARD_ASINS_MAX) await boardTakeAsins(state, market, list.slice(i, i + BOARD_ASINS_MAX), now);
+  }
+  for (const { url, parsed } of wait.pages) fileListPage(state, url, parsed, now, true);
+  return wait.pages.length;
+}
+
+/** Puts what one page showed into the outbox and the queues. */
+function fileListPage(state, targetUrl, parsed, now, isList) {
+  // Smart Priority /dp/ Queue: items with boughtPastMonth > 0 or reviewCount >= 50 go FIRST
+  const priorityKeys = parsed.batchItems
+    .filter((it) => it.asin && (it.boughtPastMonth > 0 || it.reviewCount >= 50))
+    .map((it) => `${parsed.market}:${it.asin}`)
+    .filter((k) => {
+      const a = k.split(':')[1];
+      return isFreshAsin(a, state, now) && !state.queue.includes(k);
+    });
+  const freshAsins = parsed.discoveredAsins
+    .map((a) => `${parsed.market}:${a}`)
+    .filter((k) => {
+      const a = k.split(':')[1];
+      return isFreshAsin(a, state, now) && !state.queue.includes(k) && !priorityKeys.includes(k);
+    });
+  state.queue = [...priorityKeys, ...state.queue, ...freshAsins].slice(0, 2500);
+  state.seenNodes = state.seenNodes || {};
+  for (const node of (parsed.discoveredNodes || [])) {
+    if (!node?.nodeId || !node?.url) continue;
+    if (isNonFbaSkip({ url: node.url, category: node.name || '' })) continue;
+    if (state.seenNodes[node.nodeId] && now - state.seenNodes[node.nodeId] < 24 * 3600 * 1000) continue;
+    state.seenNodes[node.nodeId] = now;
+    if (boardHolds(state)) {
+      const b = boardOf(state);
+      if (b.newPages.length < 1000 && !b.newPages.includes(node.url)) b.newPages.push(node.url);
+      continue;
+    }
+    if (!state.discoveryQueue.includes(node.url)) {
+      const isChildBestseller = /\/gp\/bestsellers\/[^/]+\/\d{5,14}\b/i.test(node.url);
+      state.discoveryQueue.splice(isChildBestseller ? 0 : Math.min(3, state.discoveryQueue.length), 0, node.url);
+    }
+  }
+  if (state.discoveryQueue.length > 900) state.discoveryQueue = state.discoveryQueue.slice(0, 900);
+
+  let batchFresh = 0;
+  if (parsed.batchItems.length > 0 && isMarketPinned(parsed.market, state)) {
+    const freshBatchItems = parsed.batchItems.filter((it) => isCatalogItemEligible(it) && isFreshAsin(it.asin, state, now) && isPriceInBounds(it.price) && !shouldSkipDeltaPost(it, state, now, parsed.market));
+    const detailCandidates = parsed.batchItems.filter((it) => !hasCatalogCategory(it) || isPriceInBounds(it.price));
+    const batchAsinKeys = new Set(detailCandidates.map((it) => `${parsed.market}:${it.asin}`));
+    state.queue = state.queue.filter((key) => !batchAsinKeys.has(String(key)));
+    state.basicQueue = enqueueDetailAsins(state.basicQueue, detailCandidates, parsed.market, state, now, 2500);
+    batchFresh = outboxAdd(state, parsed.market, freshBatchItems, now);
+    logLine(`BATCH ${parsed.market} items=${freshBatchItems.length} new=${batchFresh} waiting=${state.outbox.rows.length}`);
+  }
+  if (isList) boardBookPage(state, targetUrl, batchFresh);
+  // Yield-based pagination: queue page 2/3 whenever current page yields >= 1 fresh item
+  if (parsed.nextPageUrl && batchFresh >= 1 && !state.discoveryQueue.includes(parsed.nextPageUrl)) {
+    state.discoveryQueue.splice(Math.min(1, state.discoveryQueue.length), 0, parsed.nextPageUrl);
+  }
 }
 
 async function postToEndpoint(bodyStr, workerId = '') {
@@ -1760,6 +1868,7 @@ async function refreshAdminControls(state, cfg) {
     if (c.marketPin !== undefined) ac.marketPin = c.marketPin ? String(c.marketPin).toUpperCase() : null;
     if (c.batchSize !== undefined) ac.batchSize = Number(c.batchSize) > 0 ? Number(c.batchSize) : null;
     if (c.throttleMs !== undefined) ac.throttleMs = Number(c.throttleMs) > 0 ? Number(c.throttleMs) : null;
+    if (c.listShare !== undefined) ac.listShare = cleanShare(c.listShare, null);
     if (c.zipPool !== undefined) {
       const list = (Array.isArray(c.zipPool) ? c.zipPool : String(c.zipPool || '').split(/[\s,;]+/))
         .map((z) => String(z || '').trim())
@@ -1777,6 +1886,7 @@ async function refreshAdminControls(state, cfg) {
     state.adminControls = ac;
     if (cfg) {
       cfg.batchSize = ac.batchSize ? Math.max(10, Math.min(100, ac.batchSize)) : BATCH_SIZE;
+      cfg.listShare = ac.listShare || cfg.envListShare || DEFAULT_CONFIG.listShare;
       const jitter = Number(cfg.waitJitterMs) || 0;
       if (ac.throttleMs) cfg.waitBaseMs = Math.max(1_000, Math.min(60_000, ac.throttleMs));
       else if (cfg.envWaitBaseMs) cfg.waitBaseMs = cfg.envWaitBaseMs;
@@ -1786,6 +1896,7 @@ async function refreshAdminControls(state, cfg) {
     if (desiredMarket) applyMarketPin(state, desiredMarket);
     if (ac.disabled === true) {
       logLine('ADMIN_DISABLED hard stop requested via Edge control file; exiting');
+      await boardRelease(state);
       await outboxFlush(state, { force: true });
       saveState(state);
       try { fs.unlinkSync(LOCK_PATH); } catch { /* ignore */ }
@@ -1820,12 +1931,13 @@ function resolveEffectiveRole(cfg, state) {
   return 'hybrid';
 }
 
-function shouldFetchDiscovery(role, tickCount, queueLen) {
+function shouldFetchDiscovery(role, tickCount, queueLen, listShare = DEFAULT_CONFIG.listShare) {
   if (queueLen === 0) return true;
   // Real breadcrumb/browse-node data only lands on /dp/ product pages, so keep the
   // detail side of the mix heavy enough that the /dp/ queue actually drains.
   if (role === 'enrichment') return tickCount % 20 === 0; // 5% discovery, 95% /dp/
-  if (role === 'discovery') return tickCount % 4 === 0;   // 25% discovery, 75% /dp/
+  // Evenly spread: at 90 every tenth page is a product page. Worker V2 reads the product pages of what is found here.
+  if (role === 'discovery') return Math.floor((tickCount * listShare) / 100) > Math.floor(((tickCount - 1) * listShare) / 100);
   // 'hybrid' (Enrichment-Heavy default): 10% discovery, 90% /dp/
   return tickCount % 10 === 0;
 }
@@ -1946,7 +2058,11 @@ async function main() {
     if (stopping) return;
     stopping = true;
     logLine(`STOP ${signal} outbox=${state.outbox?.rows?.length || 0}`);
-    await Promise.race([Promise.all([outboxFlush(state, { force: true }), boardRelease(state)]), sleep(10_000)]);
+    const sendAll = async () => {
+      await listFlush(state, { force: true }); // its rows go into the outbox first
+      await Promise.all([outboxFlush(state, { force: true }), boardRelease(state)]);
+    };
+    await Promise.race([sendAll(), sleep(10_000)]);
     saveState(state);
     try { fs.unlinkSync(LOCK_PATH); } catch { /* ignore */ }
     process.exit(0);
@@ -1995,6 +2111,7 @@ async function main() {
       await refreshAdminControls(state, cfg);
     }
 
+    if (listDue(state, now)) await listFlush(state, { now });
     if (outboxDue(state, now)) await outboxFlush(state, { now });
 
     if (Number(state.backoffUntil || 0) > now) {
@@ -2011,6 +2128,7 @@ async function main() {
 
     // Every 80 requests, take a natural 2-minute human break
     if (state.tickCount % 80 === 0) {
+      await listFlush(state, { force: true });
       await outboxFlush(state, { force: true });
       saveState(state);
       await sleep(120_000);
@@ -2035,18 +2153,21 @@ async function main() {
     let targetUrl = '';
     let isBasicDetail = false;
     const pendingAsins = state.queue.length + state.basicQueue.length;
-    const doDiscovery = !cfg.collectOnly && shouldFetchDiscovery(effectiveRole, state.tickCount, pendingAsins);
+    let doDiscovery = !cfg.collectOnly && shouldFetchDiscovery(effectiveRole, state.tickCount, pendingAsins, cfg.listShare);
     if (doDiscovery) {
       if (boardHolds(state) && boardOf(state).market !== ASSIGNED_MARKET) await boardRelease(state);
+      // The last pages of this turn may still wait for their answer, and bring their own next pages.
+      if (!state.discoveryQueue.length) await listFlush(state, { force: true });
       if (boardUsable(state) && (!state.discoveryQueue.length || !boardHolds(state))) {
-        // No page is due anywhere: the next tick takes a waiting product page, or the worker rests.
         const idle = Number(boardOf(state).idleUntil || 0) > now;
         if (!idle) await boardNextPages(state);
         if (idle || (boardUsable(state) && !state.discoveryQueue.length)) {
-          if (!pendingAsins) await sleep(30_000);
-          continue;
+          if (!pendingAsins) { await sleep(30_000); continue; }
+          doDiscovery = false; // no list page is due anywhere: read a waiting product page instead
         }
       }
+    }
+    if (doDiscovery) {
       if (!state.discoveryQueue.length) boardOf(state).packId = 0;
       if (!state.discoveryQueue.length) state.discoveryQueue = ownSeedOrder(rehostSeeds(CATEGORY_SEEDS, ASSIGNED_MARKET), state.workerId);
       targetUrl = state.discoveryQueue.shift();
@@ -2123,59 +2244,9 @@ async function main() {
       if (isBasicDetail && parsed.product) {
         parsed.product = applyDetailCategoryFallback(parsed.product, state, parsed.market);
       }
-      if (doDiscovery) {
-        const unseen = [...new Set([...parsed.batchItems.map((it) => it.asin), ...parsed.discoveredAsins])].filter((a) => a && isFreshAsin(a, state, now));
-        await boardTakeAsins(state, parsed.market, unseen, now);
-      }
-      // Smart Priority /dp/ Queue: items with boughtPastMonth > 0 or reviewCount >= 50 go FIRST
-      const priorityKeys = parsed.batchItems
-        .filter((it) => it.asin && (it.boughtPastMonth > 0 || it.reviewCount >= 50))
-        .map((it) => `${parsed.market}:${it.asin}`)
-        .filter((k) => {
-          const a = k.split(':')[1];
-          return isFreshAsin(a, state, now) && !state.queue.includes(k);
-        });
-      const freshAsins = parsed.discoveredAsins
-        .map((a) => `${parsed.market}:${a}`)
-        .filter((k) => {
-          const a = k.split(':')[1];
-          return isFreshAsin(a, state, now) && !state.queue.includes(k) && !priorityKeys.includes(k);
-        });
-      state.queue = [...priorityKeys, ...state.queue, ...freshAsins].slice(0, 2500);
+      if (doDiscovery) await listArrived(state, targetUrl, parsed, now);
+      else fileListPage(state, targetUrl, parsed, now, false);
       await flushPending(3);
-      state.seenNodes = state.seenNodes || {};
-      for (const node of (parsed.discoveredNodes || [])) {
-        if (!node?.nodeId || !node?.url) continue;
-        if (isNonFbaSkip({ url: node.url, category: node.name || '' })) continue;
-        if (state.seenNodes[node.nodeId] && now - state.seenNodes[node.nodeId] < 24 * 3600 * 1000) continue;
-        state.seenNodes[node.nodeId] = now;
-        if (boardHolds(state)) {
-          const b = boardOf(state);
-          if (b.newPages.length < 1000 && !b.newPages.includes(node.url)) b.newPages.push(node.url);
-          continue;
-        }
-        if (!state.discoveryQueue.includes(node.url)) {
-          const isChildBestseller = /\/gp\/bestsellers\/[^/]+\/\d{5,14}\b/i.test(node.url);
-          state.discoveryQueue.splice(isChildBestseller ? 0 : Math.min(3, state.discoveryQueue.length), 0, node.url);
-        }
-      }
-      if (state.discoveryQueue.length > 900) state.discoveryQueue = state.discoveryQueue.slice(0, 900);
-
-      let batchFresh = 0;
-      if (parsed.batchItems.length > 0 && isMarketPinned(parsed.market, state)) {
-        const freshBatchItems = parsed.batchItems.filter((it) => isCatalogItemEligible(it) && isFreshAsin(it.asin, state, now) && isPriceInBounds(it.price) && !shouldSkipDeltaPost(it, state, now, parsed.market));
-        const detailCandidates = parsed.batchItems.filter((it) => !hasCatalogCategory(it) || isPriceInBounds(it.price));
-        const batchAsinKeys = new Set(detailCandidates.map((it) => `${parsed.market}:${it.asin}`));
-        state.queue = state.queue.filter((key) => !batchAsinKeys.has(String(key)));
-        state.basicQueue = enqueueDetailAsins(state.basicQueue, detailCandidates, parsed.market, state, now, 2500);
-        batchFresh = outboxAdd(state, parsed.market, freshBatchItems, now);
-        logLine(`BATCH ${parsed.market} items=${freshBatchItems.length} new=${batchFresh} waiting=${state.outbox.rows.length}`);
-      }
-      if (doDiscovery) boardBookPage(state, targetUrl, batchFresh);
-      // Yield-based pagination: queue page 2/3 whenever current page yields >= 1 fresh item
-      if (parsed.nextPageUrl && batchFresh >= 1 && !state.discoveryQueue.includes(parsed.nextPageUrl)) {
-        state.discoveryQueue.splice(Math.min(1, state.discoveryQueue.length), 0, parsed.nextPageUrl);
-      }
       if (parsed.product && hasCatalogCategory(parsed.product) && !isNonFbaSkip({ asin: parsed.product.asin, category: parsed.product.category, title: parsed.product.title })
         && isMarketPinned(parsed.market, state)
         && shouldCollectBasicDetail(parsed.product.asin, state, now, parsed.market)
@@ -2307,6 +2378,10 @@ export {
   pruneSeen,
   UPLOAD_MAX_ITEMS,
   UPLOAD_MAX_AGE_MS,
+  shouldFetchDiscovery,
+  listArrived,
+  listDue,
+  listFlush,
   CATEGORY_SEEDS,
   claimEdgeQueueJobs,
   completeEdgeQueueJob,
