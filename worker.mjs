@@ -20,7 +20,7 @@ const CONFIG_PATH = path.join(DATA_DIR, 'worker.config.json');
 const API_BASE = 'https://api.catalogsync.xyz';
 const EDGE_INGEST_URL = 'https://api.catalogsync.xyz/worker-ingest';
 const EDGE_API_BASE = String(process.env.EDGE_API_BASE_URL || 'https://api.catalogsync.xyz').trim().replace(/\/+$/, '');
-const WORKER_VERSION = '4.2.0-render-v2-isolated';
+const WORKER_VERSION = '4.4.0-render-v2-shared-list';
 const SOURCE_CHANNEL = 'render_v2';
 const UPDATE_URL = `${API_BASE}/api/telemetry/worker-version`;
 
@@ -29,9 +29,21 @@ const BASIC_FIELDS = [
   'asin', 'title', 'brand', 'listPrice', 'offerPrice',
   'bsr', 'subBsr', 'boughtPastMonth', 'rating', 'reviewCount',
   'category', 'rootCategory', 'categoryPath', 'subCategory', 'browseNodeId', 'rootBrowseNodeId', 'browseNodePath', 'subBrowseNodeId',
-  'stockStatus',
+  'stockStatus', 'observedAt',
 ];
-const BATCH_SIZE = 50; // ASINs per POST
+const BATCH_SIZE = 50; // ASINs per list page
+
+// Rows wait in the outbox and travel together: every upload is one storage write,
+// so a product page must never cost an upload of its own.
+const envInt = (name, fallback, min, max) => {
+  const n = Math.floor(Number(process.env[name]) || 0);
+  return n > 0 ? Math.max(min, Math.min(max, n)) : fallback;
+};
+const UPLOAD_MAX_ITEMS = envInt('UPLOAD_MAX_ITEMS', 250, 50, 500);
+const UPLOAD_MAX_AGE_MS = envInt('UPLOAD_MAX_AGE_SEC', 120, 30, 600) * 1000;
+const OUTBOX_HOLD_MAX = 2000; // rows kept while the receiver refuses uploads
+const OUTBOX_RETRY_MS = 5 * 60_000;
+const CONTROLS_EVERY_MS = 60_000;
 
 const MARKET_PLAN = [
   'US','US','US','US','US','US','US','US','US','US', // 10 US
@@ -221,24 +233,11 @@ function hashString(str) {
   return h;
 }
 
-function isMyShard(key, state) {
-  const online = Number(state?.onlineCount || 1);
-  if (online <= 1 || state?.workerSlot === undefined) return true;
-  return (hashString(key) % online) === (Number(state.workerSlot) % online);
-}
-
-function shardSeeds(arr, workerId, workerSlot, onlineCount) {
-  const len = arr.length;
-  if (!len) return [];
-  const hasServerSlot = Number(onlineCount || 0) > 1 && workerSlot !== undefined;
-  const buckets = hasServerSlot ? Math.max(2, Number(onlineCount)) : 8;
-  const bucket = hasServerSlot ? (Number(workerSlot) % buckets) : (hashString(workerId) % buckets);
-  const primary = [];
-  const rest = [];
-  for (let i = 0; i < len; i++) {
-    if (i % buckets === bucket) primary.push(arr[i]);
-    else rest.push(arr[i]);
-  }
+/** Order used only while the shared list is away: each worker starts at another eighth of the pages. */
+function ownSeedOrder(arr, workerId) {
+  const bucket = hashString(workerId) % 8;
+  const primary = arr.filter((_, i) => i % 8 === bucket);
+  const rest = arr.filter((_, i) => i % 8 !== bucket);
   return [...shuffle(primary), ...shuffle(rest)];
 }
 
@@ -272,6 +271,7 @@ function loadState(cfg) {
         if (raw.detailAttempted === undefined || !raw.detailAttempted || typeof raw.detailAttempted !== 'object' || Array.isArray(raw.detailAttempted)) raw.detailAttempted = {};
         if (raw.detailCategoryFallbacks === undefined || !raw.detailCategoryFallbacks || typeof raw.detailCategoryFallbacks !== 'object' || Array.isArray(raw.detailCategoryFallbacks)) raw.detailCategoryFallbacks = {};
         if (!Array.isArray(raw.basicQueue)) raw.basicQueue = [];
+        raw.outbox = normalizeOutbox(raw.outbox);
         raw.basicQueue = raw.basicQueue.filter((value) => /^[A-Z]{2}:[A-Z0-9]{10}$/.test(String(value || ''))).slice(0, 2500);
         if (Array.isArray(raw.discoveryQueue)) raw.discoveryQueue = raw.discoveryQueue.filter((url) => {
           try { return !new URL(url).searchParams.has('k'); } catch { return false; }
@@ -295,7 +295,7 @@ function loadState(cfg) {
     dailyOffersAjax: 0,
     dailyReviews: 0,
     queue: [],
-    discoveryQueue: shardSeeds(CATEGORY_SEEDS, workerId),
+    discoveryQueue: ownSeedOrder(CATEGORY_SEEDS, workerId),
     visited: {},
     detailVisited: {},
     detailAttempted: {},
@@ -918,6 +918,17 @@ function isFreshAsin(asin, state, now = Date.now()) {
   return !t || now - t >= FRESH_TTL_MS;
 }
 
+/** Every one of these lists answers only "was it within 24 hours?", so older entries are dead weight. */
+function pruneSeen(state, now = Date.now()) {
+  const cutoff = now - FRESH_TTL_MS;
+  for (const name of ['visited', 'deadAsins', 'seenNodes', 'detailVisited', 'detailAttempted']) {
+    const map = state?.[name];
+    for (const k of Object.keys(map || {})) if (Number(map[k] || 0) < cutoff) delete map[k];
+  }
+  const urlCutoff = now - 7 * FRESH_TTL_MS;
+  for (const k of Object.keys(state?.visitedUrls || {})) if (state.visitedUrls[k] < urlCutoff) delete state.visitedUrls[k];
+}
+
 function detailStateKey(asin, market = 'US') {
   return `${String(market || 'US').toUpperCase()}:${String(asin || '').toUpperCase()}`;
 }
@@ -1269,7 +1280,7 @@ function parsePage(url, html) {
   }
   const sizeTier = weightLbs > 0 ? (weightLbs <= 1 ? 'Small Standard' : weightLbs <= 20 ? 'Large Standard' : 'Oversize') : '';
   const offM = /(?:New|Other\s+sellers)\s*\((\d+)\)/i.exec(html);
-  const sellerCount = offM ? Math.min(499, Math.max(1, Number.parseInt(offM[1], 10))) : 1;
+  const sellerCount = offM ? Math.min(499, Math.max(1, Number.parseInt(offM[1], 10))) : 0; // 0 = the page does not say
   const dfaM = /(?:Date First Available|Publication date|Release date)[\s\S]{0,260}?([A-Za-z]+\s+\d{1,2},\s+\d{4}|\d{1,2}\s+[A-Za-z]+\s+\d{4})/i.exec(html)
     || /"Date First Available"\s*:\s*"([^"]{6,32})"/i.exec(html)
     || /dateFirstAvailable[\s\S]{0,120}?([A-Za-z]+\s+\d{1,2},\s+\d{4}|\d{1,2}\s+[A-Za-z]+\s+\d{4})/i.exec(html);
@@ -1326,7 +1337,7 @@ function parsePage(url, html) {
   };
 }
 
-const PENDING_MAX_BYTES = 2_000_000;
+const PENDING_MAX_BYTES = 10_000_000; // about 80 full uploads
 const PENDING_DESTINATION = 'r2_edge_only';
 function pendingWorkerId(obj) {
   const p = obj?.payload && typeof obj.payload === 'object' ? obj.payload : obj;
@@ -1379,6 +1390,103 @@ async function completeEdgeQueueJob(claim, status = 'ok') {
 
 async function claimEdgeQueueJobs(state, now) {
   return 0;
+}
+
+// ---------- Shared work list ----------
+// All RV2 workers draw list pages and ASINs from one list on the Edge: 20 pages at a time, and an ASIN that any
+// worker took in the last 24 hours is skipped by everyone. When the list does not answer, this worker carries on
+// with its own memory, exactly as before, and tries again ten minutes later.
+const BOARD_URL = `${EDGE_API_BASE}/render-v2/board`;
+const BOARD_RETRY_MS = 10 * 60_000;
+const BOARD_IDLE_MS = 5 * 60_000;
+const BOARD_NEW_PAGES_MAX = 120;
+
+function boardOf(state) {
+  if (!state.board || typeof state.board !== 'object') state.board = {};
+  const b = state.board;
+  if (!Array.isArray(b.results)) b.results = [];
+  if (!Array.isArray(b.newPages)) b.newPages = [];
+  if (!Array.isArray(b.pages)) b.pages = [];
+  return b;
+}
+
+const boardUsable = (state, now = Date.now()) => process.env.SHARED_LIST !== '0' && Number(boardOf(state).offUntil || 0) <= now;
+const boardHolds = (state) => Number(boardOf(state).packId || 0) > 0;
+
+async function boardCall(state, body) {
+  const b = boardOf(state);
+  if (!boardUsable(state)) return null;
+  const market = b.packId ? b.market : ASSIGNED_MARKET;
+  const newPages = b.newPages.slice(0, BOARD_NEW_PAGES_MAX);
+  const text = JSON.stringify({ market, packId: b.packId || 0, newPages, ...body });
+  try {
+    const res = await fetchWithTimeout(BOARD_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Content-Encoding': 'gzip', ...buildEdgeAuthHeaders(text, state.workerId) },
+      body: zlib.gzipSync(text),
+    }, 10_000);
+    const json = res.ok ? await res.json() : null;
+    if (!json?.ok || !Array.isArray(json.fresh)) throw new Error(`HTTP ${res.status}`);
+    b.newPages = b.newPages.slice(newPages.length);
+    b.lastOkAt = Date.now();
+    return json;
+  } catch (err) {
+    b.offUntil = Date.now() + BOARD_RETRY_MS;
+    logLine(`BOARD away (${String(err?.message || err).slice(0, 80)}): own memory for ${BOARD_RETRY_MS / 60_000}m`);
+    return null;
+  }
+}
+
+/** Reports the finished pages and draws the next ones. False when the shared list is not answering. */
+async function boardNextPages(state) {
+  const b = boardOf(state);
+  let res = await boardCall(state, { wantPages: true, results: b.results });
+  if (res?.needSeeds) {
+    b.packId = 0;
+    b.results = [];
+    b.newPages = [...rehostSeeds(CATEGORY_SEEDS, ASSIGNED_MARKET), ...b.newPages].slice(0, BOARD_NEW_PAGES_MAX);
+    res = await boardCall(state, { wantPages: true });
+  }
+  if (!res) return false;
+  b.results = [];
+  b.packId = Number(res.packId) || 0;
+  b.pages = Array.isArray(res.pages) ? res.pages : [];
+  b.market = ASSIGNED_MARKET;
+  state.discoveryQueue = [...b.pages];
+  b.idleUntil = b.pages.length > 0 ? 0 : Date.now() + BOARD_IDLE_MS;
+  logLine(b.pages.length > 0 ? `BOARD pack=${b.packId} pages=${b.pages.length}` : 'BOARD every known page was read recently, waiting for the next one');
+  return true;
+}
+
+/** Hands unfinished pages back at once (block, pause, stop, other market) so another worker can take them. */
+async function boardRelease(state) {
+  const b = boardOf(state);
+  if (!boardHolds(state)) return;
+  await boardCall(state, { release: true, results: b.results });
+  b.packId = 0;
+  b.pages = [];
+  b.results = [];
+  state.discoveryQueue = [];
+}
+
+/** Asks which of these ASINs nobody took in the last 24 hours, and marks the others as done here too. */
+async function boardTakeAsins(state, market, asins, now) {
+  const b = boardOf(state);
+  if (!boardHolds(state) || b.market !== market || asins.length === 0) return;
+  const res = await boardCall(state, { asins });
+  if (!Array.isArray(res?.fresh)) return;
+  const mine = new Set(res.fresh);
+  for (const asin of asins) {
+    if (mine.has(asin)) continue;
+    state.visited[asin] = now;
+    state.detailVisited[detailStateKey(asin, market)] = now;
+    b.skipped = Number(b.skipped || 0) + 1;
+  }
+}
+
+function boardBookPage(state, url, freshCount) {
+  const b = boardOf(state);
+  if (b.pages.includes(url) && !b.results.some((x) => x.u === url)) b.results.push({ u: url, f: freshCount });
 }
 
 async function postToEndpoint(bodyStr, workerId = '') {
@@ -1474,6 +1582,103 @@ async function postTelemetry(payload, bufferOnFail = true) {
     if (bufferOnFail) enqueuePending(safePayload, 0);
     return null;
   }
+}
+
+// ---------- Outbox: many rows, one upload ----------
+
+function normalizeOutbox(raw) {
+  const rows = Array.isArray(raw?.rows)
+    ? raw.rows.filter((r) => /^[A-Z]{2}$/.test(String(r?.market || '')) && /^[A-Z0-9]{10}$/.test(String(r?.item?.asin || '')))
+    : [];
+  return { rows, firstAt: rows.length > 0 ? Number(raw?.firstAt) || Date.now() : 0, retryAt: 0 };
+}
+
+/** Adds rows. The same ASIN seen twice before an upload becomes one row; newer non-empty fields win. */
+function outboxAdd(state, market, items, now = Date.now()) {
+  if (!state.outbox || !Array.isArray(state.outbox.rows)) state.outbox = normalizeOutbox(null);
+  const box = state.outbox;
+  const mkt = String(market || 'US').toUpperCase();
+  const at = new Map(box.rows.map((r, i) => [`${r.market}:${r.item.asin}`, i]));
+  let added = 0;
+  for (const it of Array.isArray(items) ? items : []) {
+    const asin = String(it?.asin || '').trim().toUpperCase();
+    if (!/^[A-Z0-9]{10}$/.test(asin)) continue;
+    const item = pickBasic({ ...it, asin, observedAt: new Date(now).toISOString() });
+    const key = `${mkt}:${asin}`;
+    if (at.has(key)) {
+      const row = box.rows[at.get(key)];
+      row.item = { ...row.item, ...item };
+    } else {
+      at.set(key, box.rows.length);
+      box.rows.push({ market: mkt, item });
+      added += 1;
+    }
+    if (state.visited && typeof state.visited === 'object') state.visited[asin] = now;
+    recordLastPosted(item, state, now, mkt);
+  }
+  if (box.rows.length > 0 && !box.firstAt) box.firstAt = now;
+  return added;
+}
+
+function outboxDue(state, now = Date.now()) {
+  const box = state?.outbox;
+  if (!box?.rows?.length || Number(box.retryAt || 0) > now) return false;
+  return box.rows.length >= UPLOAD_MAX_ITEMS || now - Number(box.firstAt || 0) >= UPLOAD_MAX_AGE_MS;
+}
+
+/**
+ * Uploads everything waiting, one request per market and at most UPLOAD_MAX_ITEMS rows each.
+ * Network and server errors: postTelemetry has already put the rows in pending.jsonl.
+ * A refusal (for example a revoked key): rows stay here and are tried again in 5 minutes.
+ * One upload runs at a time, so a stop signal can wait for the one already on its way.
+ */
+let uploadRunning = Promise.resolve();
+function outboxFlush(state, options = {}) {
+  uploadRunning = uploadRunning.then(() => outboxFlushNow(state, options));
+  return uploadRunning;
+}
+
+async function outboxFlushNow(state, { force = false, now = Date.now(), post = postTelemetry } = {}) {
+  const box = state?.outbox;
+  if (!box?.rows?.length || (!force && !outboxDue(state, now))) return { sent: 0, uploads: 0 };
+  const rows = box.rows;
+  state.outbox = { rows: [], firstAt: 0, retryAt: 0 };
+  const groups = new Map();
+  for (const r of rows) {
+    if (!groups.has(r.market)) groups.set(r.market, []);
+    groups.get(r.market).push(r);
+  }
+  const refused = [];
+  let sent = 0;
+  let uploads = 0;
+  for (const [market, list] of groups) {
+    for (let i = 0; i < list.length; i += UPLOAD_MAX_ITEMS) {
+      const chunk = list.slice(i, i + UPLOAD_MAX_ITEMS);
+      uploads += 1;
+      const res = await post({
+        kind: 'catalog_batch',
+        sourceChannel: SOURCE_CHANNEL,
+        workerId: state.workerId,
+        workerVersion: WORKER_VERSION,
+        marketplace: market,
+        items: chunk.map((r) => r.item),
+      });
+      if (res) sent += chunk.length;
+      else if (/^http_4(?!29)/.test(String(globalThis.__lastTelemetryErr || ''))) refused.push(...chunk);
+    }
+  }
+  if (refused.length > 0) {
+    const kept = refused.slice(-OUTBOX_HOLD_MAX);
+    for (const r of refused.slice(0, refused.length - kept.length)) delete state.visited?.[r.item.asin];
+    state.outbox = { rows: kept, firstAt: Number(box.firstAt) || now, retryAt: now + OUTBOX_RETRY_MS };
+  }
+  state.uploadCount = Number(state.uploadCount || 0) + uploads;
+  if (sent > 0) {
+    state.collectedCount = Number(state.collectedCount || 0) + sent;
+    state.lastUploadAt = now;
+  }
+  logLine(`UPLOAD rows=${rows.length} sent=${sent} requests=${uploads} held=${refused.length} total=${state.collectedCount}`);
+  return { sent, uploads };
 }
 
 async function sendHeartbeat(state, cfg) {
@@ -1581,6 +1786,8 @@ async function refreshAdminControls(state, cfg) {
     if (desiredMarket) applyMarketPin(state, desiredMarket);
     if (ac.disabled === true) {
       logLine('ADMIN_DISABLED hard stop requested via Edge control file; exiting');
+      await outboxFlush(state, { force: true });
+      saveState(state);
       try { fs.unlinkSync(LOCK_PATH); } catch { /* ignore */ }
       await sleep(500);
       process.exit(0);
@@ -1685,6 +1892,9 @@ function startHealthServer() {
         market: ASSIGNED_MARKET,
         tickCount: Number(s.tickCount || 0),
         queue: Array.isArray(s.queue) ? s.queue.length : 0,
+        outbox: Array.isArray(s.outbox?.rows) ? s.outbox.rows.length : 0,
+        uploads: Number(s.uploadCount || 0),
+        lastUploadAt: Number(s.lastUploadAt || 0),
         visited: Object.keys(s.visited || {}).length,
         collectedCount: Number(s.collectedCount || 0),
         pauseWorker: Boolean(liveCfg?.pauseWorker),
@@ -1692,6 +1902,8 @@ function startHealthServer() {
         adminPauseUntil: Number(s.adminPauseUntil || 0),
         adminDisabled: s.adminControls?.disabled === true,
         adminMarketPin: s.adminControls?.marketPin || null,
+        version: WORKER_VERSION,
+        sharedList: s.board ? { on: Number(s.board.offUntil || 0) <= Date.now() && Number(s.board.packId || 0) > 0, pagesLeft: Array.isArray(s.discoveryQueue) ? s.discoveryQueue.length : 0, skipped: Number(s.board.skipped || 0) } : null,
         batchSize: Number(liveCfg?.batchSize || BATCH_SIZE),
         throttleMs: Number(liveCfg?.waitBaseMs || 0),
         heartbeatTick: Number(s.heartbeatTick || 0),
@@ -1728,6 +1940,19 @@ async function main() {
   liveState = state;
   liveCfg = cfg;
   startHealthServer();
+  // The host sends SIGTERM before it stops or restarts the service: send what is waiting first.
+  let stopping = false;
+  const stop = async (signal) => {
+    if (stopping) return;
+    stopping = true;
+    logLine(`STOP ${signal} outbox=${state.outbox?.rows?.length || 0}`);
+    await Promise.race([Promise.all([outboxFlush(state, { force: true }), boardRelease(state)]), sleep(10_000)]);
+    saveState(state);
+    try { fs.unlinkSync(LOCK_PATH); } catch { /* ignore */ }
+    process.exit(0);
+  };
+  process.on('SIGTERM', () => { void stop('SIGTERM'); });
+  process.on('SIGINT', () => { void stop('SIGINT'); });
   logLine(`BOOT mode=${cfg.collectOnly ? 'COLLECT_ONLY' : 'FULL'} workerId=${state.workerId} role=${cfg.role} market=${ASSIGNED_MARKET} pollEvery=${cfg.pollEveryTicks} dryRun=${cfg.dryRun}`);
   // Load dashboard controls immediately on boot so disabled/pause/market pin apply before the first request.
   await refreshAdminControls(state, cfg);
@@ -1744,6 +1969,8 @@ async function main() {
       if (!state.paused || state.pausedReason !== (adminDisabled ? 'disabled' : 'paused')) {
         state.paused = true;
         state.pausedReason = adminDisabled ? 'disabled' : 'paused';
+        await outboxFlush(state, { force: true });
+        await boardRelease(state);
         saveState(state);
         logLine(`PAUSED by admin env=${cfg.pauseWorker ? 'PAUSE_WORKER' : adminDisabled ? 'DISABLED' : 'deadline'} until=${Math.max(Number(cfg.pauseUntil) || 0, Number(state.adminPauseUntil) || 0)}`);
         await sendHeartbeat(state, cfg);
@@ -1761,8 +1988,14 @@ async function main() {
       logLine('RESUMED by admin');
       await sendHeartbeat(state, cfg);
     }
-    // Refresh Edge control file (pause deadline, disabled, market pin, batch size, throttle) every tick.
-    await refreshAdminControls(state, cfg);
+    // Read the Edge control file (pause, disabled, market pin, speed) once a minute, not on every page:
+    // 20 workers asking on every page would use the whole free daily request allowance.
+    if (now - Number(state.lastControlsAt || 0) >= CONTROLS_EVERY_MS) {
+      state.lastControlsAt = now;
+      await refreshAdminControls(state, cfg);
+    }
+
+    if (outboxDue(state, now)) await outboxFlush(state, { now });
 
     if (Number(state.backoffUntil || 0) > now) {
       await sleep(Math.min(60_000, state.backoffUntil - now));
@@ -1778,6 +2011,7 @@ async function main() {
 
     // Every 80 requests, take a natural 2-minute human break
     if (state.tickCount % 80 === 0) {
+      await outboxFlush(state, { force: true });
       saveState(state);
       await sleep(120_000);
     }
@@ -1792,24 +2026,10 @@ async function main() {
 
     const effectiveRole = resolveEffectiveRole(cfg, state);
 
-    // Periodic 7-day state cleanup so state.json stays small across months
+    // Drop records that are past the 24-hour rule so memory and state.json stay small
     if (!process.env.RENDER && !process.env.WORKER_DISABLE_SELF_UPDATE && state.tickCount % 30 === 2) await maybeSelfUpdate(state);
     if (state.tickCount % 100 === 0) {
-      const cutoff = now - 7 * 24 * 3600 * 1000;
-      for (const k of Object.keys(state.visited || {})) { if (state.visited[k] < cutoff) delete state.visited[k]; }
-      for (const k of Object.keys(state.deadAsins || {})) { if (state.deadAsins[k] < cutoff) delete state.deadAsins[k]; }
-      for (const k of Object.keys(state.seenNodes || {})) { if (state.seenNodes[k] < cutoff) delete state.seenNodes[k]; }
-      // Bound state.visited to prevent unbounded RAM growth on Render Free 512 MB instances.
-      const vKeys = Object.keys(state.visited || {});
-      for (const k of vKeys) { if (Number(state.visited[k] || 0) < cutoff) delete state.visited[k]; }
-      const vRemain = Object.keys(state.visited || {});
-      if (vRemain.length > 20000) {
-        vRemain.sort((a, b) => Number(state.visited[a] || 0) - Number(state.visited[b] || 0));
-        for (let i = 0; i < vRemain.length - 20000; i++) delete state.visited[vRemain[i]];
-      }
-      for (const k of Object.keys(state.detailVisited || {})) { if (state.detailVisited[k] < cutoff) delete state.detailVisited[k]; }
-      for (const k of Object.keys(state.detailAttempted || {})) { if (state.detailAttempted[k] < cutoff) delete state.detailAttempted[k]; }
-      for (const k of Object.keys(state.visitedUrls || {})) { if (state.visitedUrls[k] < cutoff) delete state.visitedUrls[k]; }
+      pruneSeen(state, now);
     }
 
     let targetUrl = '';
@@ -1817,7 +2037,18 @@ async function main() {
     const pendingAsins = state.queue.length + state.basicQueue.length;
     const doDiscovery = !cfg.collectOnly && shouldFetchDiscovery(effectiveRole, state.tickCount, pendingAsins);
     if (doDiscovery) {
-      if (!state.discoveryQueue.length) state.discoveryQueue = shardSeeds(rehostSeeds(CATEGORY_SEEDS, ASSIGNED_MARKET), state.workerId, state.workerSlot, state.onlineCount);
+      if (boardHolds(state) && boardOf(state).market !== ASSIGNED_MARKET) await boardRelease(state);
+      if (boardUsable(state) && (!state.discoveryQueue.length || !boardHolds(state))) {
+        // No page is due anywhere: the next tick takes a waiting product page, or the worker rests.
+        const idle = Number(boardOf(state).idleUntil || 0) > now;
+        if (!idle) await boardNextPages(state);
+        if (idle || (boardUsable(state) && !state.discoveryQueue.length)) {
+          if (!pendingAsins) await sleep(30_000);
+          continue;
+        }
+      }
+      if (!state.discoveryQueue.length) boardOf(state).packId = 0;
+      if (!state.discoveryQueue.length) state.discoveryQueue = ownSeedOrder(rehostSeeds(CATEGORY_SEEDS, ASSIGNED_MARKET), state.workerId);
       targetUrl = state.discoveryQueue.shift();
     } else {
       if (!state.queue.length && !state.basicQueue.length) {
@@ -1878,7 +2109,9 @@ async function main() {
       state.lastError = `block:${status}:streak=${state.blockStreak}:wait=${Math.round(waitMs / 60_000)}m`;
       state.backoffUntil = Date.now() + waitMs;
       if (activeClaim) claimStatus = 'captcha';
+      await boardRelease(state);
       logLine(`BLOCK (${status}) on ${targetUrl} | streak=${state.blockStreak} | wait=${Math.round(waitMs / 1000)}s`);
+      await outboxFlush(state, { force: true });
       saveState(state);
       continue;
     }
@@ -1889,6 +2122,10 @@ async function main() {
       const parsed = parsePage(targetUrl, html);
       if (isBasicDetail && parsed.product) {
         parsed.product = applyDetailCategoryFallback(parsed.product, state, parsed.market);
+      }
+      if (doDiscovery) {
+        const unseen = [...new Set([...parsed.batchItems.map((it) => it.asin), ...parsed.discoveredAsins])].filter((a) => a && isFreshAsin(a, state, now));
+        await boardTakeAsins(state, parsed.market, unseen, now);
       }
       // Smart Priority /dp/ Queue: items with boughtPastMonth > 0 or reviewCount >= 50 go FIRST
       const priorityKeys = parsed.batchItems
@@ -1910,9 +2147,13 @@ async function main() {
       for (const node of (parsed.discoveredNodes || [])) {
         if (!node?.nodeId || !node?.url) continue;
         if (isNonFbaSkip({ url: node.url, category: node.name || '' })) continue;
-        if (!isMyShard(node.nodeId, state)) continue;
         if (state.seenNodes[node.nodeId] && now - state.seenNodes[node.nodeId] < 24 * 3600 * 1000) continue;
         state.seenNodes[node.nodeId] = now;
+        if (boardHolds(state)) {
+          const b = boardOf(state);
+          if (b.newPages.length < 1000 && !b.newPages.includes(node.url)) b.newPages.push(node.url);
+          continue;
+        }
         if (!state.discoveryQueue.includes(node.url)) {
           const isChildBestseller = /\/gp\/bestsellers\/[^/]+\/\d{5,14}\b/i.test(node.url);
           state.discoveryQueue.splice(isChildBestseller ? 0 : Math.min(3, state.discoveryQueue.length), 0, node.url);
@@ -1927,21 +2168,10 @@ async function main() {
         const batchAsinKeys = new Set(detailCandidates.map((it) => `${parsed.market}:${it.asin}`));
         state.queue = state.queue.filter((key) => !batchAsinKeys.has(String(key)));
         state.basicQueue = enqueueDetailAsins(state.basicQueue, detailCandidates, parsed.market, state, now, 2500);
-        const freshBatchKeys = new Set(freshBatchItems.map((it) => `${parsed.market}:${it.asin}`));
-        let anyOk = false;
-        for (let ci = 0; ci < freshBatchItems.length; ci += Number(cfg.batchSize || 50)) {
-          const chunk = freshBatchItems.slice(ci, ci + Number(cfg.batchSize || 50));
-          const bRes = await postTelemetry({ kind: 'catalog_batch', sourceChannel: SOURCE_CHANNEL, workerId: state.workerId, workerVersion: WORKER_VERSION, marketplace: parsed.market, items: chunk });
-          if (bRes) {
-            anyOk = true;
-            batchFresh += Number(bRes.freshCount ?? chunk.length) || 0;
-            for (const it of chunk) { state.visited[it.asin] = now; recordLastPosted(it, state, now, parsed.market); }
-          }
-        }
-        if (anyOk) state.collectedCount += batchFresh;
-        else batchFresh = freshBatchItems.length;
-        logLine(`BATCH ${parsed.market} items=${freshBatchItems.length} fresh=${freshBatchItems.length === 0 ? 0 : (anyOk ? batchFresh : 'err')} total=${state.collectedCount}`);
+        batchFresh = outboxAdd(state, parsed.market, freshBatchItems, now);
+        logLine(`BATCH ${parsed.market} items=${freshBatchItems.length} new=${batchFresh} waiting=${state.outbox.rows.length}`);
       }
+      if (doDiscovery) boardBookPage(state, targetUrl, batchFresh);
       // Yield-based pagination: queue page 2/3 whenever current page yields >= 1 fresh item
       if (parsed.nextPageUrl && batchFresh >= 1 && !state.discoveryQueue.includes(parsed.nextPageUrl)) {
         state.discoveryQueue.splice(Math.min(1, state.discoveryQueue.length), 0, parsed.nextPageUrl);
@@ -1965,88 +2195,16 @@ async function main() {
             if (!state.visited[ca] && !state.queue.includes(key)) state.queue.push(key);
           }
         }
-        const pRes = await postTelemetry({
-          kind: 'product',
-          sourceChannel: SOURCE_CHANNEL,
-          workerId: state.workerId,
-          workerVersion: WORKER_VERSION,
-          workerRole: effectiveRole,
-          marketplace: parsed.market,
-          asin: parsed.product.asin,
-          parentAsin: parsed.product.parentAsin,
-          title: parsed.product.title,
-          brand: parsed.product.brand,
-          manufacturer: parsed.product.manufacturer,
-          countryOfOrigin: parsed.product.countryOfOrigin,
-          isBrandRegistered: parsed.product.isBrandRegistered,
-          category: parsed.product.category,
-          rootCategory: parsed.product.rootCategory,
-          categoryPath: parsed.product.categoryPath,
-          browseNodeId: parsed.product.browseNodeId,
-          rootBrowseNodeId: parsed.product.rootBrowseNodeId,
-          browseNodePath: parsed.product.browseNodePath,
-          subBrowseNodeId: parsed.product.subBrowseNodeId,
-          offerPrice: parsed.product.price,
-          pricePerUnit: parsed.product.pricePerUnit,
-          unitCount: parsed.product.unitCount,
-          listPrice: parsed.product.listPrice,
-          bsr: parsed.product.bsr,
-          subBsr: parsed.product.subBsr,
-          subCategory: parsed.product.subCategory,
-          buyBoxSeller: parsed.product.buyBoxSeller,
-          buyBoxSellerId: parsed.product.buyBoxSellerId,
-          shipsFrom: parsed.product.shipsFrom,
-          rating: parsed.product.rating,
-          reviewCount: parsed.product.reviewCount,
-          ratingBreakdown: parsed.product.ratingBreakdown,
-          sellerCount: parsed.product.sellerCount,
-          isAmazon1P: parsed.product.isAmazon1P,
-          isFba: parsed.product.isFba,
-          isPrime: parsed.product.isPrime,
-          shippingInfo: parsed.product.shippingInfo,
-          hasAplus: parsed.product.hasAplus,
-          imageUrl: parsed.product.imageUrl,
-          weightLbs: parsed.product.weightLbs,
-          dimensions: parsed.product.dimensions,
-          sizeTier: parsed.product.sizeTier,
-          listingAge: parsed.product.listingAge,
-          variationCount: parsed.product.variationCount,
-          childAsins: parsed.product.childAsins,
-          priceRange: parsed.product.priceRange,
-          badges: parsed.product.badges,
-          badgesText: (parsed.product.badges || []).join(', '),
-          isFrequentlyReturned: parsed.product.isFrequentlyReturned,
-          couponPct: parsed.product.couponPct,
-          hasDeal: parsed.product.hasDeal,
-          snsPct: parsed.product.snsPct,
-          bulletCount: parsed.product.bulletCount,
-          bulletTexts: parsed.product.bulletTexts,
-          imageCount: parsed.product.imageCount,
-          hasVideo: parsed.product.hasVideo,
-          itemHighlights: parsed.product.itemHighlights,
-          modelNumber: parsed.product.modelNumber,
-          partNumber: parsed.product.partNumber,
-          upcEan: parsed.product.upcEan,
-          stockStatus: parsed.product.stockStatus,
-          stockQty: parsed.product.stockQty,
-          boughtPastMonth: parsed.product.boughtPastMonth,
-        });
-        if (pRes) {
-          state.collectedCount += 1;
-          state.visited[parsed.product.asin] = now;
-          recordLastPosted(parsed.product, state, now, parsed.market);
-          if (hasRequiredBasicDetails(parsed.product)) {
-            const detailKey = detailStateKey(parsed.product.asin, parsed.market);
-            state.detailVisited[detailKey] = now;
-            delete state.detailAttempted[detailKey];
-          } else {
-            state.detailAttempted[detailStateKey(parsed.product.asin, parsed.market)] = now;
-          }
-          if (activeClaim) claimStatus = 'ok';
+        outboxAdd(state, parsed.market, [parsed.product], now);
+        const detailKey = detailStateKey(parsed.product.asin, parsed.market);
+        if (hasRequiredBasicDetails(parsed.product)) {
+          state.detailVisited[detailKey] = now;
+          delete state.detailAttempted[detailKey];
         } else {
-          state.detailAttempted[detailStateKey(parsed.product.asin, parsed.market)] = now;
+          state.detailAttempted[detailKey] = now;
         }
-        logLine(`PRODUCT[${effectiveRole}] ${parsed.market}:${parsed.product.asin} ok=${!!pRes} price=${parsed.product.price || 0} bsr=${parsed.product.bsr || 0} sub=${parsed.product.subBsr || 0} node=${parsed.product.browseNodeId || '-'} cat="${parsed.product.category || '-'}" rating=${parsed.product.rating || 0} rev=${parsed.product.reviewCount || 0} bought=${parsed.product.boughtPastMonth ?? 'null'} stock=${parsed.product.stockStatus || '-'}`);
+        if (activeClaim) claimStatus = 'ok';
+        logLine(`PRODUCT[${effectiveRole}] ${parsed.market}:${parsed.product.asin} price=${parsed.product.price || 0} bsr=${parsed.product.bsr || 0} sub=${parsed.product.subBsr || 0} node=${parsed.product.browseNodeId || '-'} cat="${parsed.product.category || '-'}" rating=${parsed.product.rating || 0} rev=${parsed.product.reviewCount || 0} bought=${parsed.product.boughtPastMonth ?? 'null'} stock=${parsed.product.stockStatus || '-'}`);
       } else if (parsed.product) {
         // Filtered items are marked to prevent repeated attempts; missing basics remain retryable.
         if (!hasCatalogCategory(parsed.product)) {
@@ -2071,6 +2229,7 @@ async function main() {
         claimStatus = 'ok';
       }
     } else {
+      if (doDiscovery && typeof status === 'number') boardBookPage(state, targetUrl, 0);
       if (isBasicDetail && status !== 404 && status >= 400 && !['TypeError', 'AbortError', 'err'].includes(status)) {
         state.detailAttempted[detailStateKey(aPart, mPart)] = now;
       }
@@ -2105,6 +2264,7 @@ async function main() {
       if (state.claimedJobs?.[claimKey]) delete state.claimedJobs[claimKey];
     }
 
+    await outboxFlush(state);
     saveState(state);
     // Adaptive Auto-Throttle: 40-52s if a block occurred in the last 10 mins, else env-configurable (default 14-18s)
     const recentBlock = (Date.now() - Number(state.lastBlockAt || 0)) < 10 * 60 * 1000;
@@ -2140,6 +2300,13 @@ export {
   parsePage,
   extractCategoryNodes,
   pickBasic,
+  normalizeOutbox,
+  outboxAdd,
+  outboxDue,
+  outboxFlush,
+  pruneSeen,
+  UPLOAD_MAX_ITEMS,
+  UPLOAD_MAX_AGE_MS,
   CATEGORY_SEEDS,
   claimEdgeQueueJobs,
   completeEdgeQueueJob,
