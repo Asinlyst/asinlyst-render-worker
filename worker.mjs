@@ -1799,6 +1799,14 @@ async function main() {
       for (const k of Object.keys(state.visited || {})) { if (state.visited[k] < cutoff) delete state.visited[k]; }
       for (const k of Object.keys(state.deadAsins || {})) { if (state.deadAsins[k] < cutoff) delete state.deadAsins[k]; }
       for (const k of Object.keys(state.seenNodes || {})) { if (state.seenNodes[k] < cutoff) delete state.seenNodes[k]; }
+      // Bound state.visited to prevent unbounded RAM growth on Render Free 512 MB instances.
+      const vKeys = Object.keys(state.visited || {});
+      for (const k of vKeys) { if (Number(state.visited[k] || 0) < cutoff) delete state.visited[k]; }
+      const vRemain = Object.keys(state.visited || {});
+      if (vRemain.length > 20000) {
+        vRemain.sort((a, b) => Number(state.visited[a] || 0) - Number(state.visited[b] || 0));
+        for (let i = 0; i < vRemain.length - 20000; i++) delete state.visited[vRemain[i]];
+      }
       for (const k of Object.keys(state.detailVisited || {})) { if (state.detailVisited[k] < cutoff) delete state.detailVisited[k]; }
       for (const k of Object.keys(state.detailAttempted || {})) { if (state.detailAttempted[k] < cutoff) delete state.detailAttempted[k]; }
       for (const k of Object.keys(state.visitedUrls || {})) { if (state.visitedUrls[k] < cutoff) delete state.visitedUrls[k]; }
