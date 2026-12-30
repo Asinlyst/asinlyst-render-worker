@@ -20,7 +20,7 @@ const CONFIG_PATH = path.join(DATA_DIR, 'worker.config.json');
 const API_BASE = 'https://api.catalogsync.xyz';
 const EDGE_INGEST_URL = 'https://api.catalogsync.xyz/worker-ingest';
 const EDGE_API_BASE = String(process.env.EDGE_API_BASE_URL || 'https://api.catalogsync.xyz').trim().replace(/\/+$/, '');
-const WORKER_VERSION = '4.5.1-render-v2-all-lists';
+const WORKER_VERSION = '4.6.0-render-v2-more-facts';
 const SOURCE_CHANNEL = 'render_v2';
 const UPDATE_URL = `${API_BASE}/api/telemetry/worker-version`;
 
@@ -30,6 +30,8 @@ const BASIC_FIELDS = [
   'bsr', 'subBsr', 'boughtPastMonth', 'rating', 'reviewCount',
   'category', 'rootCategory', 'categoryPath', 'subCategory', 'browseNodeId', 'rootBrowseNodeId', 'browseNodePath', 'subBrowseNodeId',
   'stockStatus', 'observedAt',
+  // What a card of a list says beside the price. A field that is missing was not shown there, which is not the same as "no".
+  'couponPct', 'hasDeal', 'isPrime', 'isSponsored', 'listRank', 'listKind', 'imageUrl',
 ];
 const BATCH_SIZE = 50; // ASINs per list page
 
@@ -646,27 +648,55 @@ function cookieHeader(state, host) {
   return Object.entries(jar).map(([k, v]) => `${k}=${v}`).join('; ');
 }
 
-const US_ZIP_POOL = String(process.env.US_ZIP_POOL || '10001,90001,33101,60601,75201,98101')
-  .split(',')
-  .map((z) => z.trim())
-  .filter((z) => /^\d{5}$/.test(z));
+/**
+ * Prices and stock depend on where the parcel goes. Each shop gets a postcode of its own country, in the form that shop takes.
+ * Australia, the Emirates and Saudi Arabia ask for a city instead of a postcode: there it stays as the shop decides.
+ */
+const POSTCODES = {
+  US: { form: /^\d{5}$/, pool: '10001,90001,33101,60601,75201,98101' },
+  UK: { form: /^[A-Z]{1,2}\d[A-Z\d]? ?\d[A-Z]{2}$/, pool: 'SW1A 1AA,M1 1AE,B1 1BB' },
+  DE: { form: /^\d{5}$/, pool: '10115,80331,20095' },
+  FR: { form: /^\d{5}$/, pool: '75001,69001,13001' },
+  IT: { form: /^\d{5}$/, pool: '00118,20121,80121' },
+  ES: { form: /^\d{5}$/, pool: '28001,08001,41001' },
+  CA: { form: /^[A-Z]\d[A-Z] ?\d[A-Z]\d$/, pool: 'M5V 2T6,V6B 1A1,H3B 1A7' },
+  MX: { form: /^\d{5}$/, pool: '06600,64000,44100' },
+  JP: { form: /^\d{3}-?\d{4}$/, pool: '100-0001,530-0001,460-0002' },
+  IN: { form: /^\d{6}$/, pool: '110001,400001,560001' },
+};
+const ADDRESS_RETRY_MS = 10 * 60_000; // a shop that does not take the address is not asked again before every page
 
-function pickUsDeliveryZip(state, host) {
-  const adminPool = Array.isArray(state?.adminControls?.zipPool) ? state.adminControls.zipPool.filter((z) => /^\d{5}$/.test(String(z))) : [];
-  const pool = adminPool.length ? adminPool : (US_ZIP_POOL.length ? US_ZIP_POOL : ['10001']);
+function pickDeliveryZip(state, host) {
+  const market = marketFromHost(host);
+  const { form, pool } = POSTCODES[market];
+  const fits = (list) => (Array.isArray(list) ? list : []).map((z) => String(z || '').trim().toUpperCase()).filter((z) => form.test(z));
+  const own = fits(state?.adminControls?.zipPool);
+  const env = market === 'US' ? fits(String(process.env.US_ZIP_POOL || '').split(',')) : [];
+  const from = own.length ? own : env.length ? env : pool.split(',');
   state.deliveryZip = state.deliveryZip && typeof state.deliveryZip === 'object' ? state.deliveryZip : {};
-  const existing = state.deliveryZip[host];
-  if (existing && /^\d{5}$/.test(String(existing))) return String(existing);
-  const chosen = pool[Math.floor(Math.random() * pool.length)];
+  const existing = String(state.deliveryZip[host] || '');
+  if (form.test(existing)) return existing;
+  const chosen = from[Math.floor(Math.random() * from.length)];
   state.deliveryZip[host] = chosen;
   return chosen;
 }
 
-async function ensureUsZipSession(state, host, warmupHtml = '') {
-  if (!/(?:^|\.)amazon\.com$/i.test(String(host || ''))) return false;
+const wantsAddress = (state, host, now = Date.now()) =>
+  Boolean(POSTCODES[marketFromHost(host)]) && !state.deliveryZipSet?.[host] && now - Number(state.deliveryZipTried?.[host] || 0) >= ADDRESS_RETRY_MS;
+
+/** For the admin: the postcode the shop took, or '' when it took none. */
+function deliveryOf(state, market = ASSIGNED_MARKET) {
+  const host = hostForMarket(market);
+  return { market, zip: state.deliveryZipSet?.[host] ? String(state.deliveryZip?.[host] || '') : '', asks: Boolean(POSTCODES[market]) };
+}
+
+async function ensureDeliveryAddress(state, host, warmupHtml = '') {
+  if (!/(?:^|\.)amazon\.[a-z.]{2,6}$/i.test(String(host || ''))) return false;
   state.deliveryZipSet = state.deliveryZipSet && typeof state.deliveryZipSet === 'object' ? state.deliveryZipSet : {};
   if (state.deliveryZipSet[host]) return true;
-  const zip = pickUsDeliveryZip(state, host);
+  if (!wantsAddress(state, host)) return false;
+  (state.deliveryZipTried ||= {})[host] = Date.now();
+  const zip = pickDeliveryZip(state, host);
   const csrf = /name="anti-csrftoken-a2z"\s+value="([^"]+)"/i.exec(warmupHtml)?.[1]
     || /"anti-csrftoken-a2z"\s*:\s*"([^"]+)"/i.exec(warmupHtml)?.[1]
     || /id="glowValidationToken"[^>]*value="([^"]+)"/i.exec(warmupHtml)?.[1]
@@ -703,7 +733,7 @@ async function ensureUsZipSession(state, host, warmupHtml = '') {
     const ok = res.ok && /"isValidAddress"\s*:\s*1|"isAddressUpdated"\s*:\s*1/i.test(text);
     if (ok) {
       state.deliveryZipSet[host] = Date.now();
-      logLine(`US_ZIP_SET host=${host} zip=${zip}`);
+      logLine(`ADDRESS_SET host=${host} zip=${zip}`);
     }
     return ok;
   } catch {
@@ -842,6 +872,81 @@ function extractCategoryNodes(html, origin) {
   return nodes;
 }
 
+/** Which list this is: 'best', 'new', 'movers', 'wished', 'gifts' or 'search'. */
+function listKindOf(u) {
+  const p = u.pathname.toLowerCase();
+  return /bestsellers|zgbs/.test(p) ? 'best' : /new-releases/.test(p) ? 'new' : /movers-and-shakers/.test(p) ? 'movers' : /most-wished/.test(p) ? 'wished' : /most-gifted/.test(p) ? 'gifts' : 'search';
+}
+
+/** The numbers "#12" that the shop prints beside each card. They stand before their card or inside it; the first one tells which. */
+function rankBadges(html) {
+  const all = [...html.matchAll(/class="[^"]*zg-bdg-text[^"]*"[^>]*>\s*#([\d,]{1,6})/gi)].map((x) => [x.index, Number(x[1].replace(/,/g, ''))]);
+  if (all.length === 0) return null;
+  const cards = [...html.matchAll(/data-asin="[A-Z0-9]{10}"/gi)].map((x) => x.index);
+  const before = all[0][0] < cards[0];
+  return (at) => {
+    const i = cards.indexOf(at);
+    const [from, to] = before ? [i > 0 ? cards[i - 1] : 0, at] : [at, cards[i + 1] ?? html.length];
+    return all.find(([p]) => p > from && p < to)?.[1] || 0;
+  };
+}
+
+/** "Save 15% with coupon" or "Save $5.00 with coupon", also when the words stand in separate tags. */
+function couponOf(chunk, price) {
+  const at = chunk.search(/coupon/i);
+  if (at < 0) return 0;
+  const text = stripHtml(chunk.slice(Math.max(0, at - 700), at + 700)).replace(/\s+/g, ' ');
+  const m = /(?:Save|Apply)\s+(?:an?\s+extra\s+)?(?:(\d{1,2})\s?%|\$\s?(\d+(?:\.\d{1,2})?))\s+(?:with\s+|on\s+)?(?:a\s+|the\s+)?coupon/i.exec(text);
+  if (!m) return 0;
+  if (m[1]) return Number(m[1]);
+  const off = Number(m[2]);
+  return off > 0 && off < price ? Math.max(1, Math.min(90, Math.round((off / price) * 100))) : 0;
+}
+
+/** The product picture of a card in its full size: the shop puts the size between two dots, which only makes it longer. */
+function cardImage(chunk) {
+  const m = /https:\/\/(?:m\.media-amazon|images-[a-z]{2,3}\.ssl-images-amazon)\.com\/images\/I\/([A-Za-z0-9%+_-]{8,24})\.[^"\s]*?(jpg|png|webp)/i.exec(chunk);
+  return m ? `https://m.media-amazon.com/images/I/${m[1]}.${m[2].toLowerCase()}` : '';
+}
+
+/** On a search page the chosen department stands in bold in the menu, among links to its parents and children. */
+function chosenDepartment(block) {
+  if (!block) return '';
+  const end = block.search(/<\/ul>/i);
+  let name = '';
+  for (const m of (end > 0 ? block.slice(0, end) : block).matchAll(/class="[^"]*\b(?:a-text-bold|puis-bold-weight-text)\b[^"]*"[^>]*>([\s\S]{1,300}?)<\/span>/gi)) {
+    const text = stripHtml(m[1]).replace(/\s+/g, ' ').trim();
+    if (isRealCategoryLabel(text) && !/^(?:categor(?:y|ies)|see more)$/i.test(text)) name = text.slice(0, 80);
+  }
+  return name;
+}
+
+const NODE_NAMES_MAX = 6000;
+/** Every menu names the categories it links to. Remembered, so a list that does not say its own name still gets one. */
+function readNodeNames(html, ownId, ownName) {
+  const names = {};
+  const menus = [/id="wayfinding-breadcrumbs_feature_div"[\s\S]{0,4000}/i, /id="departments"[\s\S]{0,12000}/i, /id="zg_browseRoot"[\s\S]{0,20000}|id="zg-left-col"[\s\S]{0,20000}|class="[^"]*zg-browse-(?:root|group)[\s\S]{0,20000}/i];
+  for (const re of menus) {
+    const block = re.exec(html)?.[0];
+    if (!block) continue;
+    for (const m of block.matchAll(/<a\b[^>]*href="([^"]{5,900})"[^>]*>([\s\S]{1,400}?)<\/a>/gi)) {
+      const href = m[1].replace(/&amp;/gi, '&');
+      const id = (/\/(?:bestsellers|zgbs|new-releases|movers-and-shakers|most-wished-for)\/[a-z0-9-]+\/(\d{5,14})\b/i.exec(href) || /[?&]node=(\d{5,14})\b/i.exec(href) || /[?&](?:rh|bbn)=n(?:%3A|:)(\d{5,14})\b/i.exec(href) || [])[1];
+      const text = stripHtml(m[2]).replace(/\s+/g, ' ').replace(/^[\u2039<\s]+/, '').trim();
+      if (id && text.length <= 80 && isRealCategoryLabel(text) && !/^see\b|top\s+100|^clear\b/i.test(text)) names[id] ||= text;
+    }
+  }
+  if (ownId && ownName) names[ownId] = ownName;
+  return names;
+}
+
+function learnNodeNames(state, names) {
+  state.nodeNames = state.nodeNames && typeof state.nodeNames === 'object' ? state.nodeNames : {};
+  for (const [id, name] of Object.entries(names || {})) state.nodeNames[id] = name;
+  const ids = Object.keys(state.nodeNames);
+  if (ids.length > NODE_NAMES_MAX) for (const id of ids.slice(0, ids.length - NODE_NAMES_MAX)) delete state.nodeNames[id];
+}
+
 const ISBN10_PATTERN = /^[0-9]{9}[0-9X]$/;
 const NON_FBA_CATEGORY = /^(books|kindle store|kindle ebooks?|audible.*|digital music|movies & tv|prime video|apps & games|gift cards|magazine subscriptions|amazon devices)(\s*>|$)|\b(kindle store|kindle ebooks?|audible audiobooks?)\b/i;
 const NON_FBA_TITLE = /\[(dvd|blu-ray|4k|vhs|audio\s*cd|cd|vinyl|mp3|kindle|paperback|hardcover|audiobook)\]|\b(kindle edition|audible audiobook|audio cd|blu-ray|a memoir of)\b/i;
@@ -967,6 +1072,8 @@ function shouldSkipDeltaPost(item, state, now = Date.now(), market = 'US') {
   const curBought = item.boughtPastMonth === null || item.boughtPastMonth === undefined ? null : Number(item.boughtPastMonth);
   if (curNode && !prev.n) return false;
   if (curCat && !prev.c) return false;
+  if (item.couponPct !== undefined && Number(item.couponPct) !== Number(prev.k || 0)) return false;
+  if (item.hasDeal !== undefined && Boolean(item.hasDeal) !== Boolean(prev.d)) return false;
   if (curBought !== null && (prev.m === null || prev.m === undefined)) return false;
   if (curStock !== String(prev.s || '')) return false;
   const prevP = Number(prev.p || 0) || 0;
@@ -998,6 +1105,8 @@ function recordLastPosted(item, state, now = Date.now(), market = 'US') {
     s: String(item.stockStatus || '').trim(),
     n: String(item.browseNodeId || '').trim(),
     c: String(item.category || '').trim(),
+    ...(Number(item.couponPct) > 0 ? { k: Number(item.couponPct) } : {}),
+    ...(item.hasDeal ? { d: 1 } : {}),
     m: item.boughtPastMonth === null || item.boughtPastMonth === undefined ? null : Number(item.boughtPastMonth),
     t: now,
   };
@@ -1104,10 +1213,11 @@ function parsePage(url, html) {
       .filter((t) => isRealCategoryLabel(t));
     const listCategoryPath = listBcLinks.join(' > ').slice(0, 220);
     const listRootCategory = (listBcLinks[0] || '').slice(0, 80);
+    const deptBlock = listBcLinks.length ? '' : (/id="departments"[\s\S]{0,12000}/i.exec(html) || [])[0] || '';
     const isDeptPage = /\/(?:gp\/(?:bestsellers|new-releases)|zgbs)\//i.test(u.pathname);
     const listCategory = listBcLinks.length
       ? listBcLinks[listBcLinks.length - 1].slice(0, 80)
-      : (isDeptPage && isRealCategoryLabel(h1) ? h1.slice(0, 80) : '');
+      : (isDeptPage && isRealCategoryLabel(h1) ? h1.slice(0, 80) : chosenDepartment(deptBlock));
     const nodeParam = (u.searchParams.get('node') || '').trim()
       || ((/(?:^|[?&])rh=n(?:%3A|:)(\d{5,14})\b/i.exec(u.search) || [])[1] || '')
       || ((/\/(?:gp\/(?:bestsellers|new-releases)|zgbs)\/[a-z0-9-]+\/(\d{5,14})\b/i.exec(u.pathname) || [])[1] || '');
@@ -1118,11 +1228,19 @@ function parsePage(url, html) {
 
     const batchItems = [];
     const seen = new Set();
+    const listKind = listKindOf(u);
+    const isSearch = listKind === 'search';
+    const badges = rankBadges(html);
+    const firstPage = (Number(u.searchParams.get('page') || u.searchParams.get('pg') || '1') || 1) === 1;
+    let place = 0;
     const cardRe = /data-asin="([A-Z0-9]{10})"([\s\S]{0,14000}?)(?=data-asin="[A-Z0-9]{10}"|$)/gi;
     let m;
     while ((m = cardRe.exec(html)) && batchItems.length < 50) {
       const a = m[1].toUpperCase();
-      if (seen.has(a) || ISBN10_PATTERN.test(a)) continue;
+      if (seen.has(a)) continue;
+      const isSponsored = /Sponsored|puis-sponsored-label/i.test(m[2].slice(0, 900));
+      if (!isSponsored) place += 1; // paid places do not count
+      if (ISBN10_PATTERN.test(a)) continue;
       const chunk = m[2];
       const tM = /<h2[^>]*class="[^"]*a-text-normal[^"]*"[^>]*>[\s\S]{0,200}?<span[^>]*>([\s\S]*?)<\/span>/i.exec(chunk)
         || /<span[^>]*class="[^"]*a-text-normal[^"]*"[^>]*>([\s\S]*?)<\/span>/i.exec(chunk)
@@ -1158,11 +1276,11 @@ function parsePage(url, html) {
         || /class="a-size-base s-underline-text"[^>]*>\s*\(?([\d,]+)\)?/i.exec(chunk)
         || /a-icon-star[\s\S]{0,450}?<span[^>]*>\s*\(?([\d,]+)\)?\s*<\/span>/i.exec(chunk);
       const reviewCount = revCardM ? (Number.parseInt(revCardM[1].replace(/,/g, ''), 10) || 0) : 0;
-      const isSponsored = /Sponsored|puis-sponsored-label/i.test(chunk.slice(0, 900));
-      const isPrime = /a-icon-prime|Prime\s*FREE|FREE\s+delivery/i.test(chunk);
+      const isPrime = /a-icon-prime|aria-label="(?:Amazon )?Prime/i.test(chunk);
       const hasDeal = /Limited\s+time\s+deal|Lightning\s+Deal|Deal\s+of\s+the\s+Day/i.test(chunk);
-      const cpnM = /Save\s+(\d{1,2})%\s+(?:with\s+)?coupon/i.exec(chunk);
-      const couponPct = cpnM ? (Number.parseInt(cpnM[1], 10) || 0) : 0;
+      const couponPct = couponOf(chunk, price);
+      const listRank = badges ? badges(m.index) : firstPage && !isSponsored ? place : 0;
+      const imageUrl = cardImage(chunk);
       const boughtPastMonth = parseBoughtCount(chunk);
       if (price > 0 && !isPriceInBounds(price)) continue;
       batchItems.push({
@@ -1170,7 +1288,12 @@ function parsePage(url, html) {
         ...(listCategory ? { category: listCategory } : {}),
         ...(listCategoryPath ? { categoryPath: listCategoryPath, rootCategory: listRootCategory } : {}),
         ...(listBrowseNodeId ? { browseNodeId: listBrowseNodeId } : {}),
-        isSponsored, isPrime, hasDeal, couponPct, boughtPastMonth,
+        boughtPastMonth,
+        // Only a search card has a place for all of these; a bestseller card without one has said nothing.
+        ...(isSearch ? { hasDeal, couponPct, isSponsored } : { ...(hasDeal ? { hasDeal } : {}), ...(couponPct > 0 ? { couponPct } : {}) }),
+        ...(isPrime ? { isPrime } : {}),
+        ...(listRank > 0 ? { listRank, listKind } : {}),
+        ...(imageUrl ? { imageUrl } : {}),
       });
     }
 
@@ -1186,7 +1309,7 @@ function parsePage(url, html) {
     } else if (!dpMatch && isDeptPage && !u.searchParams.has('pg') && batchItems.length >= 25) {
       nextPageUrl = `${u.origin}${u.pathname}?pg=2`;
     }
-    return { market, discoveredAsins, discoveredNodes, nextPageUrl, batchItems, product: null };
+    return { market, discoveredAsins, discoveredNodes, nextPageUrl, batchItems, product: null, nodeId: listBrowseNodeId, nodeNames: readNodeNames(html, listBrowseNodeId, listCategory) };
   }
 
   const asin = dpMatch[1].toUpperCase();
@@ -1266,8 +1389,9 @@ function parsePage(url, html) {
   const buyBoxSellerId = '';
   const ratingBreakdown = null;
   const badges = '';
-  const couponPct = 0;
-  const hasDeal = false;
+  // Not read on product pages here, so nothing is claimed about them.
+  const couponPct = undefined;
+  const hasDeal = undefined;
   const snsPct = 0;
   const dimensions = '';
   const modelNumber = '';
@@ -1303,7 +1427,7 @@ function parsePage(url, html) {
   const boughtPastMonth = parseBoughtCount(html);
   const bulletTexts = [];
   const descriptionText = '';
-  const isPrime = false;
+  const isPrime = undefined;
   const shippingInfo = '';
   const priceRange = '';
   const itemHighlights = [];
@@ -1595,6 +1719,14 @@ function fileListPage(state, targetUrl, parsed, now, isList) {
   }
   if (state.discoveryQueue.length > 900) state.discoveryQueue = state.discoveryQueue.slice(0, 900);
 
+  learnNodeNames(state, parsed.nodeNames);
+  const ownName = parsed.nodeId ? state.nodeNames[parsed.nodeId] : '';
+  if (ownName && parsed.batchItems.some((it) => !it.category)) {
+    // The rules for whole categories hold for a name that was learned later, too.
+    if (isNonFbaSkip({ category: ownName })) parsed.batchItems = [];
+    parsed.batchItems = parsed.batchItems.map((it) => (it.category ? it : { ...it, category: ownName })).filter((it) => !isHalalBlocked({ title: it.title, category: it.category }));
+  }
+
   let batchFresh = 0;
   if (parsed.batchItems.length > 0 && isMarketPinned(parsed.market, state)) {
     const freshBatchItems = parsed.batchItems.filter((it) => isCatalogItemEligible(it) && isFreshAsin(it.asin, state, now) && isPriceInBounds(it.price) && !shouldSkipDeltaPost(it, state, now, parsed.market));
@@ -1831,6 +1963,7 @@ async function sendHeartbeat(state, cfg) {
       runId: state.runId,
       collected: Number(state.collectedCount) || 0,
       captchas: Number(state.captchaCount) || 0,
+      delivery: deliveryOf(state, state.adminControls?.marketPin || ASSIGNED_MARKET),
       lastError: String(state.lastError || '').slice(0, 160),
     }, false);
   } catch { /* heartbeat failures never stop collection */ }
@@ -1900,9 +2033,10 @@ async function refreshAdminControls(state, cfg) {
     if (c.throttleMs !== undefined) ac.throttleMs = Number(c.throttleMs) > 0 ? Number(c.throttleMs) : null;
     if (c.listShare !== undefined) ac.listShare = cleanShare(c.listShare, null);
     if (c.zipPool !== undefined) {
-      const list = (Array.isArray(c.zipPool) ? c.zipPool : String(c.zipPool || '').split(/[\s,;]+/))
+      // Which of them fit the shop is decided when one is picked.
+      const list = (Array.isArray(c.zipPool) ? c.zipPool : String(c.zipPool || '').split(/[,;]+/))
         .map((z) => String(z || '').trim())
-        .filter((z) => /^\d{5}$/.test(z));
+        .filter((z) => /^[A-Z0-9][A-Z0-9 -]{2,8}[A-Z0-9]$/i.test(z));
       const nextPool = list.length ? [...new Set(list)].slice(0, 20) : null;
       const prevKey = Array.isArray(ac.zipPool) ? ac.zipPool.join(',') : '';
       const nextKey = nextPool ? nextPool.join(',') : '';
@@ -1910,6 +2044,7 @@ async function refreshAdminControls(state, cfg) {
       if (prevKey !== nextKey && state.deliveryZipSet) {
         for (const h of Object.keys(state.deliveryZipSet)) delete state.deliveryZipSet[h];
         if (state.deliveryZip) for (const h of Object.keys(state.deliveryZip)) delete state.deliveryZip[h];
+        state.deliveryZipTried = {};
       }
     }
     ac.updatedAt = c.updatedAt || null;
@@ -2050,6 +2185,7 @@ function startHealthServer() {
         throttleMs: Number(liveCfg?.waitBaseMs || 0),
         heartbeatTick: Number(s.heartbeatTick || 0),
         captchas: Number(s.captchaCount || 0),
+        delivery: deliveryOf(s, s.adminControls?.marketPin || ASSIGNED_MARKET),
         runId: s.runId || '',
         lastError: s.lastError || '',
         lastTelemetryErr: String(globalThis.__lastTelemetryErr || ''),
@@ -2239,10 +2375,10 @@ async function main() {
     const targetHost = new URL(targetUrl).hostname;
     if (!cookieHeader(state, targetHost)) {
       const warm = await fetchAmazon(`https://${targetHost}/gp/bestsellers`, state);
-      if (!warm.blocked && warm.html) await ensureUsZipSession(state, targetHost, warm.html);
+      if (!warm.blocked && warm.html) await ensureDeliveryAddress(state, targetHost, warm.html);
       await sleep(2500 + Math.floor(Math.random() * 2000));
-    } else if (/\bamazon\.com$/i.test(targetHost) && !state.deliveryZipSet?.[targetHost]) {
-      await ensureUsZipSession(state, targetHost);
+    } else if (wantsAddress(state, targetHost)) {
+      await ensureDeliveryAddress(state, targetHost);
     }
 
     const got = await fetchAmazon(targetUrl, state);
@@ -2253,6 +2389,7 @@ async function main() {
       if (state.cookies?.[targetHost]) delete state.cookies[targetHost];
       if (state.deliveryZipSet?.[targetHost]) delete state.deliveryZipSet[targetHost];
       if (state.deliveryZip?.[targetHost]) delete state.deliveryZip[targetHost];
+      if (state.deliveryZipTried?.[targetHost]) delete state.deliveryZipTried[targetHost];
       const waitMs = state.blockStreak === 1
         ? 5 * 60_000 + Math.floor(Math.random() * 30_000)
         : state.blockStreak === 2
@@ -2404,6 +2541,9 @@ export {
   recordLastPosted,
   parsePage,
   extractCategoryNodes,
+  ensureDeliveryAddress,
+  deliveryOf,
+  learnNodeNames,
   pickBasic,
   normalizeOutbox,
   outboxAdd,
