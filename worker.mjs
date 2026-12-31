@@ -20,7 +20,7 @@ const CONFIG_PATH = path.join(DATA_DIR, 'worker.config.json');
 const API_BASE = 'https://api.catalogsync.xyz';
 const EDGE_INGEST_URL = 'https://api.catalogsync.xyz/worker-ingest';
 const EDGE_API_BASE = String(process.env.EDGE_API_BASE_URL || 'https://api.catalogsync.xyz').trim().replace(/\/+$/, '');
-const WORKER_VERSION = '4.6.0-render-v2-more-facts';
+const WORKER_VERSION = '4.7.0-render-v2-fewer-uploads';
 const SOURCE_CHANNEL = 'render_v2';
 const UPDATE_URL = `${API_BASE}/api/telemetry/worker-version`;
 
@@ -41,8 +41,8 @@ const envInt = (name, fallback, min, max) => {
   const n = Math.floor(Number(process.env[name]) || 0);
   return n > 0 ? Math.max(min, Math.min(max, n)) : fallback;
 };
-const UPLOAD_MAX_ITEMS = envInt('UPLOAD_MAX_ITEMS', 250, 50, 500);
-const UPLOAD_MAX_AGE_MS = envInt('UPLOAD_MAX_AGE_SEC', 120, 30, 600) * 1000;
+const UPLOAD_MAX_ITEMS = envInt('UPLOAD_MAX_ITEMS', 500, 50, 500);
+const UPLOAD_MAX_AGE_MS = envInt('UPLOAD_MAX_AGE_SEC', 240, 30, 600) * 1000;
 const OUTBOX_HOLD_MAX = 2000; // rows kept while the receiver refuses uploads
 const OUTBOX_RETRY_MS = 5 * 60_000;
 const CONTROLS_EVERY_MS = 60_000;
@@ -140,11 +140,8 @@ function logLine(msg) {
   } catch { /* ignore */ }
 }
 
-const USER_AGENTS = [
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36',
-];
+// One identity, always the same: a worker that is blocked stops and slows down, it does not change its face.
+const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 const CATEGORY_SEEDS = [
   'https://www.amazon.com/gp/movers-and-shakers',
@@ -293,7 +290,7 @@ function loadState(cfg) {
   const workerId = makeWorkerId(cfg);
   return {
     workerId,
-    ua: USER_AGENTS[Math.floor(Math.random() * USER_AGENTS.length)],
+    ua: USER_AGENT,
     cookies: {},
     blockStreak: 0,
     lastBlockAt: 0,
@@ -715,7 +712,7 @@ async function ensureDeliveryAddress(state, host, warmupHtml = '') {
     const res = await fetch(`https://${host}/portal-migration/hz/glow/address-change?actionSource=glow`, {
       method: 'POST',
       headers: {
-        'User-Agent': state.ua || USER_AGENTS[0],
+        'User-Agent': USER_AGENT,
         'Content-Type': 'application/x-www-form-urlencoded',
         'Accept': 'text/html,*/*;q=0.8',
         'Accept-Language': 'en-US,en;q=0.9',
@@ -746,7 +743,7 @@ async function ensureDeliveryAddress(state, host, warmupHtml = '') {
 async function fetchAmazon(url, state) {
   const u = new URL(url);
   const host = u.hostname;
-  if (!state.ua) state.ua = USER_AGENTS[0];
+  state.ua = USER_AGENT; // an older saved state may still hold another one
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), 14000);
   try {
@@ -1896,8 +1893,12 @@ function outboxFlush(state, options = {}) {
 async function outboxFlushNow(state, { force = false, now = Date.now(), post = postTelemetry } = {}) {
   const box = state?.outbox;
   if (!box?.rows?.length || (!force && !outboxDue(state, now))) return { sent: 0, uploads: 0 };
-  const rows = box.rows;
-  state.outbox = { rows: [], firstAt: 0, retryAt: 0 };
+  // Full loads go; what is left over waits for the next one instead of costing an upload of its own.
+  const young = !force && now - Number(box.firstAt || 0) < UPLOAD_MAX_AGE_MS;
+  const whole = young ? Math.floor(box.rows.length / UPLOAD_MAX_ITEMS) * UPLOAD_MAX_ITEMS : box.rows.length;
+  const rows = box.rows.slice(0, whole);
+  const rest = box.rows.slice(whole);
+  state.outbox = { rows: rest, firstAt: rest.length > 0 ? now : 0, retryAt: 0 };
   const groups = new Map();
   for (const r of rows) {
     if (!groups.has(r.market)) groups.set(r.market, []);
@@ -1923,8 +1924,8 @@ async function outboxFlushNow(state, { force = false, now = Date.now(), post = p
     }
   }
   if (refused.length > 0) {
-    const kept = refused.slice(-OUTBOX_HOLD_MAX);
-    for (const r of refused.slice(0, refused.length - kept.length)) delete state.visited?.[r.item.asin];
+    const kept = [...refused, ...state.outbox.rows].slice(-OUTBOX_HOLD_MAX);
+    for (const r of refused.slice(0, Math.max(0, refused.length + rest.length - kept.length))) delete state.visited?.[r.item.asin];
     state.outbox = { rows: kept, firstAt: Number(box.firstAt) || now, retryAt: now + OUTBOX_RETRY_MS };
   }
   state.uploadCount = Number(state.uploadCount || 0) + uploads;
