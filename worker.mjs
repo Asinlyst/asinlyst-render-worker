@@ -20,7 +20,7 @@ const CONFIG_PATH = path.join(DATA_DIR, 'worker.config.json');
 const API_BASE = 'https://api.catalogsync.xyz';
 const EDGE_INGEST_URL = 'https://api.catalogsync.xyz/worker-ingest';
 const EDGE_API_BASE = String(process.env.EDGE_API_BASE_URL || 'https://api.catalogsync.xyz').trim().replace(/\/+$/, '');
-const WORKER_VERSION = '4.7.0-render-v2-fewer-uploads';
+const WORKER_VERSION = '4.8.0-render-v2-every-country';
 const SOURCE_CHANNEL = 'render_v2';
 const UPDATE_URL = `${API_BASE}/api/telemetry/worker-version`;
 
@@ -647,11 +647,11 @@ function cookieHeader(state, host) {
 
 /**
  * Prices and stock depend on where the parcel goes. Each shop gets a postcode of its own country, in the form that shop takes.
- * Australia, the Emirates and Saudi Arabia ask for a city instead of a postcode: there it stays as the shop decides.
+ * Australia asks for a postcode with its city, the Emirates and Saudi Arabia for a city.
  */
 const POSTCODES = {
-  US: { form: /^\d{5}$/, pool: '10001,90001,33101,60601,75201,98101' },
-  UK: { form: /^[A-Z]{1,2}\d[A-Z\d]? ?\d[A-Z]{2}$/, pool: 'SW1A 1AA,M1 1AE,B1 1BB' },
+  US: { form: /^\d{5}$/, pool: '10001,90001,60601,77001,33101,75201,98101,30301,85001,19102,80202,02108' },
+  UK: { form: /^[A-Z]{1,2}\d[A-Z\d]? ?\d[A-Z]{2}$/, pool: 'SW1A 1AA,M1 1AE,B1 1BB,LS1 4DY,G2 1DU,BS1 4DJ' },
   DE: { form: /^\d{5}$/, pool: '10115,80331,20095' },
   FR: { form: /^\d{5}$/, pool: '75001,69001,13001' },
   IT: { form: /^\d{5}$/, pool: '00118,20121,80121' },
@@ -660,8 +660,21 @@ const POSTCODES = {
   MX: { form: /^\d{5}$/, pool: '06600,64000,44100' },
   JP: { form: /^\d{3}-?\d{4}$/, pool: '100-0001,530-0001,460-0002' },
   IN: { form: /^\d{6}$/, pool: '110001,400001,560001' },
+  AU: { form: /^\d{4} [A-Z][A-Z .'-]{2,30}$/, pool: '2000 SYDNEY,3000 MELBOURNE,4000 BRISBANE' },
+  AE: { form: /^[A-Z][A-Z .'-]{2,30}$/, pool: 'DUBAI,ABU DHABI,SHARJAH' },
+  SA: { form: /^[A-Z][A-Z .'-]{2,30}$/, pool: 'RIYADH,JEDDAH,DAMMAM' },
 };
 const ADDRESS_RETRY_MS = 10 * 60_000; // a shop that does not take the address is not asked again before every page
+
+/** The place in the words of that shop's own address window. */
+function placeFields(market, place) {
+  if (market === 'AU') return { locationType: 'POSTAL_CODE_WITH_CITY', zipCode: place.slice(0, 4), city: place.slice(5) };
+  if (market === 'AE' || market === 'SA') {
+    const city = place.toLowerCase().replace(/(^|[ -])[a-z]/g, (c) => c.toUpperCase());
+    return { locationType: 'CITY', city, cityName: city };
+  }
+  return { locationType: 'LOCATION_INPUT', zipCode: place };
+}
 
 function pickDeliveryZip(state, host) {
   const market = marketFromHost(host);
@@ -684,7 +697,7 @@ const wantsAddress = (state, host, now = Date.now()) =>
 /** For the admin: the postcode the shop took, or '' when it took none. */
 function deliveryOf(state, market = ASSIGNED_MARKET) {
   const host = hostForMarket(market);
-  return { market, zip: state.deliveryZipSet?.[host] ? String(state.deliveryZip?.[host] || '') : '', asks: Boolean(POSTCODES[market]) };
+  return { market, zip: state.deliveryZipSet?.[host] ? String(state.deliveryZip?.[host] || '') : '', asks: Boolean(POSTCODES[market]), tried: Boolean(state.deliveryZipTried?.[host]) };
 }
 
 async function ensureDeliveryAddress(state, host, warmupHtml = '') {
@@ -699,8 +712,7 @@ async function ensureDeliveryAddress(state, host, warmupHtml = '') {
     || /id="glowValidationToken"[^>]*value="([^"]+)"/i.exec(warmupHtml)?.[1]
     || '';
   const body = new URLSearchParams({
-    locationType: 'LOCATION_INPUT',
-    zipCode: zip,
+    ...placeFields(marketFromHost(host), zip),
     deviceType: 'web',
     storeContext: 'generic',
     pageType: 'Gateway',
@@ -1952,6 +1964,7 @@ function isSilentBlock(state, { blocked, html }, isList) {
 }
 
 async function sendHeartbeat(state, cfg) {
+  state.toldPlace = deliveryOf(state, state.adminControls?.marketPin || ASSIGNED_MARKET).zip;
   try {
     await postTelemetry({
       kind: 'heartbeat',
@@ -2037,7 +2050,7 @@ async function refreshAdminControls(state, cfg) {
       // Which of them fit the shop is decided when one is picked.
       const list = (Array.isArray(c.zipPool) ? c.zipPool : String(c.zipPool || '').split(/[,;]+/))
         .map((z) => String(z || '').trim())
-        .filter((z) => /^[A-Z0-9][A-Z0-9 -]{2,8}[A-Z0-9]$/i.test(z));
+        .filter((z) => /^[A-Z0-9][A-Z0-9 .'-]{1,34}[A-Z0-9]$/i.test(z));
       const nextPool = list.length ? [...new Set(list)].slice(0, 20) : null;
       const prevKey = Array.isArray(ac.zipPool) ? ac.zipPool.join(',') : '';
       const nextKey = nextPool ? nextPool.join(',') : '';
@@ -2286,7 +2299,8 @@ async function main() {
       continue;
     }
 
-    if (now - Number(state.lastHeartbeatAt || 0) >= 300_000) {
+    // The shop takes the address a little after the start: the admin hears it then, not five minutes later.
+    if (now - Number(state.lastHeartbeatAt || 0) >= 300_000 || deliveryOf(state, state.adminControls?.marketPin || ASSIGNED_MARKET).zip !== (state.toldPlace ?? '')) {
       state.lastHeartbeatAt = now;
       await sendHeartbeat(state, cfg);
     }
