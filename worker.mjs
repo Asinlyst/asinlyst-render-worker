@@ -20,7 +20,7 @@ const CONFIG_PATH = path.join(DATA_DIR, 'worker.config.json');
 const API_BASE = 'https://api.catalogsync.xyz';
 const EDGE_INGEST_URL = 'https://api.catalogsync.xyz/worker-ingest';
 const EDGE_API_BASE = String(process.env.EDGE_API_BASE_URL || 'https://api.catalogsync.xyz').trim().replace(/\/+$/, '');
-const WORKER_VERSION = '4.8.0-render-v2-every-country';
+const WORKER_VERSION = '4.8.1-render-v2-empty-lists';
 const SOURCE_CHANNEL = 'render_v2';
 const UPDATE_URL = `${API_BASE}/api/telemetry/worker-version`;
 
@@ -1963,6 +1963,25 @@ function isSilentBlock(state, { blocked, html }, isList) {
   return true;
 }
 
+/**
+ * Small categories have lists without a single product, and they stand side by side: four of them look like a block.
+ * One page that always has products tells which it is. Without products there, it is a block and the worker rests as before.
+ */
+async function lineIsFree(state, host) {
+  await sleep(2500 + Math.floor(Math.random() * 1500));
+  const { blocked, html } = await fetchAmazon(`https://${host}/gp/bestsellers`, state);
+  return !blocked && /data-asin="[A-Z0-9]{10}"|\/dp\/[A-Z0-9]{10}/i.test(html || '');
+}
+
+/** What a page came to: as it is, or blocked. */
+async function judgePage(state, got, isList, host) {
+  if (!isSilentBlock(state, got, isList)) return got;
+  if (!(await lineIsFree(state, host))) return { blocked: true, status: 'no_product', html: '' };
+  state.blockStreak = 0;
+  logLine('EMPTY_LISTS the shop still shows products elsewhere, going on');
+  return got;
+}
+
 async function sendHeartbeat(state, cfg) {
   state.toldPlace = deliveryOf(state, state.adminControls?.marketPin || ASSIGNED_MARKET).zip;
   try {
@@ -2397,7 +2416,7 @@ async function main() {
     }
 
     const got = await fetchAmazon(targetUrl, state);
-    const { blocked, status, html } = isSilentBlock(state, got, doDiscovery) ? { blocked: true, status: 'no_product', html: '' } : got;
+    const { blocked, status, html } = await judgePage(state, got, doDiscovery, targetHost);
     if (blocked) {
       state.blockStreak = Number(state.blockStreak || 0) + 1;
       state.lastBlockAt = Date.now();
@@ -2569,6 +2588,7 @@ export {
   UPLOAD_MAX_AGE_MS,
   shouldFetchDiscovery,
   isSilentBlock,
+  judgePage,
   listArrived,
   listDue,
   listFlush,
